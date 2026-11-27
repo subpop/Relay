@@ -108,11 +108,6 @@ final class CallViewModel: CallViewModelProtocol {
     /// The LiveKit key provider used for per-participant AES-GCM frame encryption.
     @ObservationIgnored
     private var keyProvider: BaseKeyProvider?
-    /// `true` when the HKDF-SHA256 cryptor was successfully swapped in.
-    /// `false` means we fell back to the default PBKDF2 provider and interop
-    /// with Element Call will fail.
-    @ObservationIgnored
-    private var hkdfKeyProviderInstalled: Bool = false
     /// Runs the MatrixRTC side of the call: membership, SFU tokens, keys.
     @ObservationIgnored
     private let coordinator: RTCCallCoordinator
@@ -277,19 +272,18 @@ final class CallViewModel: CallViewModelProtocol {
         room.add(delegate: delegate)
 
         if isRoomEncrypted {
-            let result = Self.makeKeyProvider()
-            self.keyProvider = result.provider
-            self.hkdfKeyProviderInstalled = result.hkdfInstalled
+            self.keyProvider = Self.makeKeyProvider()
         }
     }
 
     /// A per-participant key provider matching MSC4195: HKDF-SHA256 key
     /// derivation (LiveKit's Swift default is PBKDF2, which peers would
-    /// not match), a 256-entry keyring for the 0–255 key indices, and the
-    /// default `LKFrameEncryptionKey` ratchet salt.
-    private static func makeKeyProvider() -> (provider: BaseKeyProvider, hkdfInstalled: Bool) {
-        let result = CallE2EE.makeHKDFKeyProvider(ratchetWindowSize: 10, keyRingSize: 256)
-        return (result.provider, result.hkdfInstalled)
+    /// not match), 128-bit AES keys, a 256-entry keyring for the 0–255 key
+    /// indices, and the default `LKFrameEncryptionKey` ratchet salt.
+    private static func makeKeyProvider() -> BaseKeyProvider {
+        BaseKeyProvider(options: KeyProviderOptions(
+            sharedKey: false, ratchetWindowSize: 10, keyRingSize: 256,
+            keyDerivationAlgorithm: .hkdf, keySize: .bits128))
     }
 
     // MARK: - CallViewModelProtocol
@@ -316,10 +310,6 @@ final class CallViewModel: CallViewModelProtocol {
                 throw CallViewModelError.noPublishingConnection
             }
             connectingPhase = "Joining call server…"
-            if isE2eeEnabled, !hkdfKeyProviderInstalled {
-                RelayLog.calls.warning(
-                    "LiveKit E2EE: HKDF swap failed, using PBKDF2; peers will derive different frame keys room=\(self.roomID, privacy: .private(mask: .hash))")
-            }
             // Microphone publish waits until our key is installed: frames
             // reaching peers before it would be undecryptable.
             try await room.connect(
@@ -431,25 +421,17 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     private func install(_ key: RTCMediaKey, on provider: BaseKeyProvider?) {
-        guard let provider else { return }
-        if let failure = CallE2EE.setRawKey(
-            key.key, on: provider, participantId: key.identity, index: Int32(key.index)) {
-            RelayLog.calls.warning(
-                "E2EE key install failed index=\(key.index, privacy: .public): \(failure, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))")
-        }
+        provider?.setKey(keyData: key.key, participantId: key.identity, index: Int32(key.index))
     }
 
     /// Encrypt our outgoing frames with the active key's index.
     private func applySenderKeyIndex() {
-        guard let ownKey, let manager = room.e2eeManager else { return }
+        guard let ownKey, let keyProvider else { return }
         if let identity = room.localParticipant.identity?.stringValue, identity != ownKey.identity {
             RelayLog.calls.error(
                 "LiveKit identity differs from our MatrixRTC identity; peers cannot map our media room=\(self.roomID, privacy: .private(mask: .hash))")
         }
-        if !CallE2EE.setSenderKeyIndex(Int32(ownKey.index), in: manager, localIdentity: ownKey.identity) {
-            RelayLog.calls.error(
-                "Could not set the sender key index; key rotation will not take effect room=\(self.roomID, privacy: .private(mask: .hash))")
-        }
+        keyProvider.setCurrentKeyIndex(Int32(ownKey.index))
     }
 
     /// Wait for the coordinator to activate our first key, which it does
@@ -476,7 +458,7 @@ final class CallViewModel: CallViewModelProtocol {
         for (url, connection) in wanted where subscriptionRooms[url] == nil {
             let subscription = LiveKit.Room()
             subscription.add(delegate: delegate)
-            let provider = isE2eeEnabled ? Self.makeKeyProvider().provider : nil
+            let provider = isE2eeEnabled ? Self.makeKeyProvider() : nil
             for key in remoteKeys.values { install(key, on: provider) }
             subscriptionRooms[url] = subscription
             subscriptionKeyProviders[url] = provider
