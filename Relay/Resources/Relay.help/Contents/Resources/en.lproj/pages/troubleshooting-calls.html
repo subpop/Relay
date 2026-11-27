@@ -19,6 +19,10 @@
 
     <p>If your calls fail to connect, or connect but show no audio or video, this page walks you through capturing the data Relay's maintainers need to diagnose the issue.</p>
 
+    <h2>Before you capture</h2>
+
+    <p>If the Call button is unavailable, hold the pointer over it to see why. Relay disables it when your homeserver doesn't support stable MatrixRTC, when calls aren't enabled in the room and you can't enable them, or when you don't have permission to join calls. None of these is a bug in Relay; see <a href="making-calls.html">Make and join calls</a>.</p>
+
     <h2>Quick capture (3 minutes)</h2>
 
     <p>Relay logs call diagnostics to unified logging (subsystem <code>app.subpop.Relay</code>, category <code>Call</code>). Capture them while you reproduce the issue:</p>
@@ -40,24 +44,23 @@
 
     <p>Sample line:</p>
 
-    <pre><code>2026-09-28 09:12:44.101 Df relay[1234:abcd] [app.subpop.Relay:Call] Connected to call existingRemoteParticipants=1 room=!abc:example.org</code></pre>
+    <pre><code>2026-09-28 09:12:44.101 Df relay[1234:abcd] [app.subpop.Relay:Call] Connected to call SFUs=2 room=&lt;private&gt;</code></pre>
 
     <h2>What's safe to share</h2>
 
-    <p>The capture contains:</p>
+    <p>Relay marks identifying values as private, so macOS redacts them in captures unless you've turned on private logging. The capture can contain:</p>
     <ul>
-        <li>Your Matrix room ID (<code>!&hellip;:server</code>) and device IDs</li>
-        <li>Per-call membership UUIDs and key indices</li>
-        <li>Your homeserver hostname</li>
-        <li>SHA-256 fingerprints (first 8 hex chars) of encryption keys, <strong>never the keys themselves</strong></li>
+        <li>Hashes of your Matrix room ID and of participants' call identities</li>
+        <li>Whether the call is encrypted and how many call servers it uses</li>
+        <li>Error descriptions from your homeserver or the call server</li>
+        <li>The names of your camera and microphone, if private logging is on</li>
     </ul>
 
     <p>It does <strong>not</strong> contain:</p>
     <ul>
-        <li>Raw E2EE keys</li>
-        <li>OpenID tokens or LiveKit JWTs</li>
+        <li>Encryption keys</li>
+        <li>Access tokens or call server tokens</li>
         <li>Message contents, names, or avatars</li>
-        <li>The OpenID access token used for SFU auth</li>
     </ul>
 
     <div class="callout tip">
@@ -76,27 +79,31 @@
         </thead>
         <tbody>
             <tr>
-                <td><code>Fetching call credentials</code></td>
-                <td>The call attempt started; subsequent events should show whether discovery and token exchange succeeded.</td>
+                <td><code>Connecting to call E2EE=enabled</code> or <code>E2EE=disabled</code></td>
+                <td>The call attempt started. Calls are encrypted only in encrypted rooms.</td>
             </tr>
             <tr>
-                <td><code>SFU URL discovered</code></td>
-                <td>Your homeserver advertises a LiveKit SFU. Good.</td>
+                <td><code>Call slot lookup failed</code></td>
+                <td>Relay couldn't read the room's call settings from your homeserver. It falls back to what it has stored, so the Call button may be out of date until the homeserver is reachable.</td>
             </tr>
             <tr>
-                <td><code>Failed to fetch call credentials</code> with <code>"This homeserver has no LiveKit call server configured&hellip;"</code></td>
-                <td>Your homeserver doesn't expose <code>org.matrix.msc4143.rtc_foci</code> in <code>.well-known/matrix/client</code>, and the unstable transports endpoint isn't supported. Ask your homeserver admin to configure MatrixRTC.</td>
+                <td><code>Call connection failed</code></td>
+                <td>Joining failed before media started. The error says why: for example, no call server is available on your homeserver or any participant's, calls were turned off in the room, or the call server refused the token.</td>
             </tr>
             <tr>
-                <td><code>Call credentials obtained</code></td>
-                <td>Token exchange succeeded. If the call still fails after this, the problem is downstream of credential acquisition.</td>
+                <td><code>LiveKit connection rejected</code></td>
+                <td>The call server refused the connection. This is usually a call server configuration problem on the homeserver side.</td>
+            </tr>
+            <tr>
+                <td><code>Connected to call SFUs=N</code></td>
+                <td>You joined. <code>N</code> is the number of call servers in use: yours, plus one for each other homeserver whose participants publish media on their own call server.</td>
             </tr>
         </tbody>
     </table>
 
     <h3>Connected-but-no-media signals</h3>
 
-    <p>If the call reaches the <strong>Connected to call</strong> event but you can't see or hear anyone, the failure is in the encryption-key exchange or frame routing.</p>
+    <p>If the call reaches the <strong>Connected to call</strong> event but you can't see or hear someone, the failure is in reaching their call server, in the encryption keys, or in matching their media to the call.</p>
 
     <table>
         <thead>
@@ -104,16 +111,20 @@
         </thead>
         <tbody>
             <tr>
-                <td><code>Distributed E2EE key to N user(s)</code> followed by <code>Received E2EE key from &hellip;</code> for each peer</td>
-                <td>Key exchange is happening. If you still have no media, the problem is in the frame-decoder routing &mdash; note the participant identity in the message, this is the identity LiveKit assigned to the peer.</td>
+                <td><code>Could not subscribe on a member's SFU</code></td>
+                <td>Relay couldn't connect to the call server another participant publishes on, so their media is unavailable. Their homeserver's call server may be down or refusing participants from other homeservers.</td>
             </tr>
             <tr>
-                <td>No <code>Received E2EE key from &hellip;</code> events at all</td>
-                <td>Peers aren't sending you their keys, or the widget bridge isn't running. Check whether the room is configured as encrypted (E2EE is enabled only for encrypted Matrix rooms).</td>
+                <td><code>E2EE missing key for audio track</code> (or <code>video track</code>)</td>
+                <td>Media arrived before that participant's encryption key. It's normal for a moment after someone joins; if it persists, their key never reached you.</td>
             </tr>
             <tr>
-                <td><code>Widget bridge started</code> but no later events</td>
-                <td>The widget driver is waiting for capability negotiation that never completes. Likely an SDK or homeserver-side issue.</td>
+                <td><code>E2EE failure on &hellip; track</code></td>
+                <td>Media arrived but couldn't be decrypted with the keys Relay has. Your app and the participant's derive different keys or use different key indices.</td>
+            </tr>
+            <tr>
+                <td><code>LiveKit identity differs from our MatrixRTC identity</code></td>
+                <td>The call server assigned you an identity that other participants can't match to your call membership, so they can't decrypt or attribute your media.</td>
             </tr>
         </tbody>
     </table>
@@ -123,21 +134,21 @@
     <p>These specific event sequences point to a known class of failure:</p>
 
     <ol>
-        <li><strong>No <code>Call credentials obtained</code> event after <code>Fetching call credentials</code>.</strong> Credential exchange is failing. Almost always a homeserver-side or SFU-side configuration problem; the maintainers will need to know which homeserver you're on.</li>
-        <li><strong><code>Connected to call</code> but no <code>Distributed E2EE key</code> event.</strong> The Matrix call-member state event went out, but no peers existed at the time you connected, or the local cache of call members is stale. If others were already in the call, this is a Relay bug worth reporting.</li>
-        <li><strong><code>Received E2EE key from &hellip;</code> events present, but you still see no media from those peers.</strong> Frame-cryptor routing is misaligned with the LiveKit participant identity. Please attach the capture and note the LiveKit participant identity you see in those messages.</li>
+        <li><strong><code>Call connection failed</code> on a homeserver where other clients can call.</strong> Relay and the other client disagree about the call setup. Note which client you compared with.</li>
+        <li><strong>Repeated <code>E2EE missing key</code> for one participant.</strong> Their encryption key isn't reaching you. Note whether you've verified each other's sessions and which app they use.</li>
+        <li><strong><code>E2EE failure</code> events in an encrypted call.</strong> Frame encryption is misaligned between apps. Please attach the capture and note which app the affected participant uses.</li>
     </ol>
 
     <h2>Deeper captures</h2>
 
-    <p>For really hard cases (the SFU is rejecting our JWT with no useful error, or the LiveKit room itself never finishes initialising) the maintainers sometimes need the low-level RTC trace from inside the LiveKit SDK on top of the call capture above. Widen the predicate to the whole app subsystem:</p>
+    <p>For really hard cases (the call server rejects the connection with no useful error, or the connection never finishes setting up) the maintainers sometimes need the low-level RTC trace from inside the LiveKit SDK on top of the call capture above. Widen the predicate to the whole app subsystem:</p>
 
     <pre><code>log stream --predicate 'subsystem == "app.subpop.Relay"' \
            --level debug &gt; relay-call-trace.log</code></pre>
 
     <p>Stop with <kbd>&#x2303;C</kbd> once the call has failed, then share <code>relay-call-trace.log</code>.</p>
 
-    <p>The wider capture contains more verbose internal trace including LiveKit SDK output. It's safe in the same way the call capture is (no key material, no tokens), but it does contain more verbose timing and routing data. Share it through the same channel you'd share the call-only file.</p>
+    <p>The wider capture contains more verbose internal trace including LiveKit SDK output. It's safe in the same way the call capture is (no keys, no tokens), but it does contain more verbose timing and routing data. Share it through the same channel you'd share the call-only file.</p>
 
     <h2>Reporting</h2>
 
@@ -146,7 +157,7 @@
     <ul>
         <li>The <code>relay-call-trace.log</code> capture (Call category; wider app-subsystem capture for hard cases)</li>
         <li>Your homeserver hostname (e.g. <code>matrix.example.org</code>)</li>
-        <li>Whether other clients (Element X, Element Web) succeed at calling on the same account</li>
+        <li>Whether other clients with stable MatrixRTC support succeed at calling on the same account</li>
         <li>A one-line description of what you saw: "fails to connect", "connects but no audio", "connects but no video", etc.</li>
     </ul>
 

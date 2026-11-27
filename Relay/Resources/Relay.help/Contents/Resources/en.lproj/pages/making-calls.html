@@ -18,17 +18,29 @@
     <h1>Make and join calls</h1>
 
     <h2>About MatrixRTC calls</h2>
-    <p>Relay uses MatrixRTC with LiveKit for audio and video calls. Calls are end-to-end encrypted in encrypted rooms. Your homeserver must have a LiveKit SFU configured to support calls.</p>
+    <p>Relay uses MatrixRTC with LiveKit for audio and video calls. Calls are end-to-end encrypted in encrypted rooms. To make calls, your homeserver must support stable MatrixRTC, including delayed events, and have a LiveKit call server. Relay checks this automatically and rechecks it while it runs, so calls become available as soon as your homeserver is updated.</p>
 
     <h2>Start a call</h2>
     <ol>
-        <li>Click the <strong>Call</strong> button in the toolbar of any room.</li>
-        <li>A confirmation dialog appears.</li>
-        <li>The call opens in a dedicated window.</li>
+        <li>In the room's toolbar, click the <strong>Call</strong> button to start a video call. To start an audio-only call, click the arrow next to the button and choose <strong>Start Audio Call</strong>.</li>
+        <li>The call opens in its own window. Your camera turns on only for a video call.</li>
     </ol>
 
     <h2>Join an ongoing call</h2>
-    <p>When someone else starts a call in a room, the toolbar button changes to <strong>Join Call</strong>. Click it to join.</p>
+    <p>When people are already in a room's call, the Call button joins it. Before you join, the button shows what you'll share:</p>
+    <ul>
+        <li><strong>Join with Video:</strong> joins with your camera on.</li>
+        <li><strong>Join with Audio Only:</strong> joins with your camera off. This is the default when everyone in the call is audio-only.</li>
+    </ul>
+    <p>Click the arrow next to the button to choose the other option. You can turn your camera on or off at any time during the call.</p>
+
+    <h2>Rooms without calls enabled</h2>
+    <p>A room needs calls enabled before anyone can call in it. Rooms you create in Relay have calls enabled, except public rooms.</p>
+    <ul>
+        <li>If you're allowed to change the room's settings, clicking the Call button asks whether to enable calls. Click <strong>Enable Calls and Start</strong>. Everyone in the room can then start and join calls.</li>
+        <li>Otherwise, the Call button is unavailable. Hold the pointer over it to see why, and ask a room admin to enable calls.</li>
+    </ul>
+    <p>If a room becomes encrypted after calls were enabled, its call settings need updating before calls work again. A room admin can do this by clicking the Call button.</p>
 
     <h2>Call controls</h2>
     <p>The call window has a translucent floating control bar at the bottom:</p>
@@ -41,6 +53,13 @@
     <h2>Multi-participant calls</h2>
     <p>With multiple participants, video feeds arrange in a responsive tile grid. Each participant's tile shows their video, name, and microphone status. A glow effect indicates who is currently speaking.</p>
 
+    <h2>Participant warnings</h2>
+    <p>A participant's name can show a warning symbol:</p>
+    <ul>
+        <li><strong>Yellow triangle:</strong> the participant's audio or video doesn't belong to anyone who has joined the call. They may not be who they appear to be.</li>
+        <li><strong>Orange open lock:</strong> in an encrypted call, the participant's app shares call audio and video outside end-to-end encryption, for example with a phone network. Anything you say or show can be heard or seen beyond the call.</li>
+    </ul>
+
     <h2>Connection phases</h2>
     <p>When connecting, Relay shows step indicators as it contacts the call server and sets up the media connection. This typically takes a few seconds.</p>
 
@@ -49,7 +68,7 @@
     </div>
 
     <div class="callout note">
-        <p><strong class="callout-label">Note: </strong>Calls require your homeserver to have MatrixRTC configured. If you see a credentials error, ask your homeserver administrator about MatrixRTC support.</p>
+        <p><strong class="callout-label">Note: </strong>If the Call button says your homeserver doesn't support calls yet, ask your homeserver administrator about stable MatrixRTC and a LiveKit call server.</p>
     </div>
 
     <div class="see-also">
