@@ -1,0 +1,54 @@
+// Copyright 2026 Link Dupont
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import Foundation
+import MatrixKit
+import MatrixKitSwiftData
+import MatrixRTC
+import Testing
+
+@testable import Relay
+
+@Suite @MainActor
+struct CallAvailabilityTests {
+    @Test(arguments: [true, false])
+    func callSlotInitialStateMatchesRoomEncryption(encrypted: Bool) {
+        let event = RelayCallService.callSlotInitialState(encrypted: encrypted)
+        #expect(event.type == "m.rtc.slot")
+        #expect(event.stateKey == "m.call#room")
+        let slot = RTCSlot(stateKey: event.stateKey, content: event.content)
+        #expect(slot?.status == .open)
+        #expect(slot?.application?.type == "m.call")
+        #expect(slot?.isJoinable(inEncryptedRoom: encrypted) == true)
+    }
+
+    @Test func signedOutClientReportsUnsupported() async {
+        let client = RelayClient()
+        #expect(await client.callAvailability(roomId: "!room:x") == .serverUnsupported)
+    }
+
+    @Test func slotStoreAdoptsWithoutOverridingSync() async throws {
+        let container = try MatrixStore.makeInMemory()
+        let store = RelayRTCSlotStore(
+            reader: MatrixStoreReader(modelContainer: container),
+            writer: MatrixStoreWriter(modelContainer: container))
+        let room = RoomId(unchecked: "!room:x")
+        let open = CallApplication.openSlot(encryptedRoom: true).content
+        try await store.adoptSlot(roomId: room, slotId: "m.call#room", content: open)
+        try await store.adoptSlot(
+            roomId: room, slotId: "m.call#room", content: ["status": .string("closed")])
+        let stored = try await store.storedSlotContents(roomId: room)
+        #expect(stored["m.call#room"] == open)
+    }
+}

@@ -69,6 +69,11 @@ final class RelayRoomOperations {
                 type: "m.room.encryption",
                 content: ["algorithm": .string("m.megolm.v1.aes-sha2")]))
         }
+        if !isSpace, !isPublic {
+            // MSC4196: private rooms (preset private_chat) open the m.call
+            // slot at creation, so members can call without an admin.
+            initialState.append(RelayCallService.callSlotInitialState(encrypted: isEncrypted))
+        }
         if !initialState.isEmpty {
             request.initialState = initialState
         }
@@ -101,7 +106,9 @@ final class RelayRoomOperations {
         request.initialState = [
             InitialStateEvent(
                 type: "m.room.encryption",
-                content: ["algorithm": .string("m.megolm.v1.aes-sha2")])
+                content: ["algorithm": .string("m.megolm.v1.aes-sha2")]),
+            // MSC4196: trusted_private_chat rooms open the m.call slot.
+            RelayCallService.callSlotInitialState(encrypted: true),
         ]
         request.powerLevelContentOverride = [
             "events": .object(["org.matrix.msc3401.call.member": .int(0)])

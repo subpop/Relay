@@ -357,6 +357,7 @@ final class RelayClient {
     @ObservationIgnored private var verificationService: RelayVerificationService?
     @ObservationIgnored private let roomStore = RelayRoomStore()
     @ObservationIgnored private var roomOperations: RelayRoomOperations?
+    @ObservationIgnored private var callService: RelayCallService?
     var storeWriter: MatrixStoreWriter? { roomStore.writer }
     var storeReader: MatrixStoreReader? { roomStore.reader }
     /// Rooms whose stored image packs were reconciled with server state this session.
@@ -600,6 +601,7 @@ final class RelayClient {
         verificationService?.stop()
         verificationService = nil
         roomOperations = nil
+        callService = nil
         authState = .loggedOut
         remoteSignOutNoticed = false
         advertisedUploadLimit = nil
@@ -1595,6 +1597,16 @@ final class RelayClient {
 
     // MARK: - Calls
 
+    /// Whether a call can be started or joined in `roomId`, and why not
+    /// (see `RelayCallService.callAvailability`).
+    func callAvailability(roomId: String) async -> RTCCallAvailability {
+        guard let callService else { return .serverUnsupported }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        return await callService.callAvailability(
+            roomId: matrixRoomId, reader: storeReader,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
     /// Joins the MatrixRTC call in `roomId` and returns a LiveKit-backed
     /// view model for it.
     ///
@@ -2403,6 +2415,7 @@ final class RelayClient {
         self.client = client
         verificationService = RelayVerificationService(client: client)
         roomOperations = RelayRoomOperations(client: client)
+        callService = RelayCallService(client: client)
         authState = .loggedIn(userId: userId)
         remoteSignOutNoticed = false
         resetActivityState()
@@ -3178,6 +3191,9 @@ final class RelayClient {
             })
         {
             await typingTracker.setLocalUser(client.userId)
+            if let reader = roomStore.reader, let writer = roomStore.writer {
+                callService?.attachStore(reader: reader, writer: writer)
+            }
         }
     }
 
@@ -3379,6 +3395,7 @@ final class RelayClient {
         guard let userId = client.userId,
                MatrixStore.databaseURL(for: userId) != nil else { return }
         roomStore.reset(userId: userId)
+        callService?.detachStore()
         await typingTracker.setLocalUser(nil)
         guard self.client === client else { return }
         imagePackRefreshedRooms = []
