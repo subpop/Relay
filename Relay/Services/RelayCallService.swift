@@ -27,8 +27,10 @@ final class RelayCallService {
     /// Slot lookups: stored slots, fetched once from the server when an
     /// older store never recorded them. Nil until the store opens.
     private var slotLoader: RTCSlotLoader?
-    /// Capabilities for MatrixRTC support checks, fetched once per session.
-    private var capabilities: ServerCapabilities?
+    /// The last MatrixRTC server-support verdict and when it was reached.
+    /// Rechecked on demand (see `supportIsFresh`), so a homeserver that
+    /// gains support while Relay runs is noticed without a relaunch.
+    private var support: (supported: Bool, checkedAt: Date)?
 
     init(client: MatrixClient) {
         self.client = client
@@ -54,6 +56,36 @@ final class RelayCallService {
             type: RTCIdentifier.slotEventType, stateKey: slot.slotId, content: slot.content)
     }
 
+    /// How long a MatrixRTC support verdict stands: a minute while the
+    /// server lacks support (or the check failed), so an upgrade or a
+    /// recovered network is picked up quickly; an hour once supported.
+    nonisolated static let supportRecheck: (unsupported: TimeInterval, supported: TimeInterval)
+        = (60, 3600)
+
+    /// Whether a cached verdict can still be used at `now`.
+    nonisolated static func supportIsFresh(
+        _ cached: (supported: Bool, checkedAt: Date)?, now: Date
+    ) -> Bool {
+        guard let cached else { return false }
+        let lifetime = cached.supported ? supportRecheck.supported : supportRecheck.unsupported
+        return now.timeIntervalSince(cached.checkedAt) < lifetime
+    }
+
+    /// Whether the homeserver supports stable MatrixRTC, refetching
+    /// `/versions` and capabilities together when the cached verdict is
+    /// stale. Either fetch failing reads as unsupported, rechecked soon.
+    private func serverSupported() async -> Bool {
+        if Self.supportIsFresh(support, now: .now), let support {
+            return support.supported
+        }
+        async let capabilities = try? client.auth.capabilities()
+        let versions = await client.refreshServerVersions()
+        let supported = RTCServerSupport.isSupported(
+            versions: versions, capabilities: await capabilities)
+        support = (supported, .now)
+        return supported
+    }
+
     /// Whether a call can be started or joined in `roomId`, and why not:
     /// server support, the room's `m.call` slot, and the local user's
     /// permissions. Fetches the slot once if an older store never saw it.
@@ -61,9 +93,7 @@ final class RelayCallService {
         roomId: RoomId, reader: MatrixStoreReader?, roomIsEncrypted: Bool
     ) async -> RTCCallAvailability {
         guard let userId = client.userId, let slotLoader else { return .serverUnsupported }
-        if capabilities == nil {
-            capabilities = try? await client.auth.capabilities()
-        }
+        let serverSupported = await serverSupported()
         let slotId = CallApplication.slotId
         let contents: [String: [String: AnyCodable]]
         do {
@@ -78,8 +108,7 @@ final class RelayCallService {
             rule(userId, state?.powerLevels, state?.createEventSender, state?.createEventContent)
         }
         return RTCCallAvailability.evaluate(
-            serverSupported: RTCServerSupport.isSupported(
-                versions: client.serverVersions, capabilities: capabilities),
+            serverSupported: serverSupported,
             slot: contents[slotId].flatMap { RTCSlot(stateKey: slotId, content: $0) },
             roomIsEncrypted: roomIsEncrypted,
             canOpenSlot: check(RTCPermissions.canOpenSlot),

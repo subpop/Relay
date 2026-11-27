@@ -38,6 +38,28 @@ struct CallAvailabilityTests {
         #expect(await client.callAvailability(roomId: "!room:x") == .serverUnsupported)
     }
 
+    /// Seconds since the check, whether it found support, and whether the
+    /// verdict is still usable.
+    nonisolated static let freshnessCases: [(TimeInterval, Bool, Bool)] = [
+        (30, false, true),
+        (61, false, false),
+        (30 * 60, true, true),
+        (3601, true, false),
+    ]
+
+    @Test(arguments: freshnessCases)
+    func serverSupportIsRecheckedSoonerWhileUnsupported(
+        elapsed: TimeInterval, supported: Bool, fresh: Bool
+    ) {
+        let checkedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(RelayCallService.supportIsFresh(
+            (supported, checkedAt), now: checkedAt.addingTimeInterval(elapsed)) == fresh)
+    }
+
+    @Test func noVerdictIsNeverFresh() {
+        #expect(!RelayCallService.supportIsFresh(nil, now: .now))
+    }
+
     @Test func slotStoreAdoptsWithoutOverridingSync() async throws {
         let container = try MatrixStore.makeInMemory()
         let store = RelayRTCSlotStore(
