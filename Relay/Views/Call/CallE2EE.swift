@@ -18,15 +18,17 @@ import ObjectiveC.runtime
 
 /// LiveKit E2EE plumbing for MatrixRTC calls.
 ///
-/// Key generation and participant-identity derivation live in MatrixKit's
-/// ``CallKeyDistributor`` (``generateKey()`` / ``liveKitIdentity``); this
-/// file holds the two pieces that must touch LiveKit types directly:
+/// Keys, their rotation, and participant identities come from MatrixKit's
+/// MatrixRTC (`RTCPerMemberEncryption`, `LiveKitTransportRules`); this file
+/// holds the pieces that must touch LiveKit types directly:
 ///
 /// - ``makeHKDFKeyProvider(ratchetWindowSize:keyRingSize:)`` builds a
 ///   `BaseKeyProvider` whose internal frame cryptor derives keys with
-///   HKDF-SHA256 instead of the SDK default PBKDF2, matching Element Call.
-/// - ``setRawKey(_:on:participantId:index:)`` installs raw AES key bytes
+///   HKDF-SHA256 instead of the SDK default PBKDF2, as MSC4195 requires.
+/// - ``setRawKey(_:on:participantId:index:)`` installs raw key bytes
 ///   under a participant identity, bypassing the string-based setter.
+/// - ``setSenderKeyIndex(_:in:localIdentity:)`` points our outgoing frame
+///   cryptors at the active key, which LiveKit never does for media.
 enum CallE2EE {
     /// Builds a `BaseKeyProvider` whose internal `LKRTCFrameCryptorKeyProvider`
     /// is configured for **HKDF-SHA256** key derivation instead of the LiveKit

@@ -77,12 +77,6 @@ final class RelayRoomOperations {
         if !initialState.isEmpty {
             request.initialState = initialState
         }
-        if !isSpace {
-            // Ordinary members can publish m.call.member state to join calls.
-            request.powerLevelContentOverride = [
-                "events": .object(["org.matrix.msc3401.call.member": .int(0)])
-            ]
-        }
         let roomId = try await client.createRoom(request)
         // Creation cannot be retried if m.direct bookkeeping fails.
         if isDirect, let userId = client.userId {
@@ -109,9 +103,6 @@ final class RelayRoomOperations {
                 content: ["algorithm": .string("m.megolm.v1.aes-sha2")]),
             // MSC4196: trusted_private_chat rooms open the m.call slot.
             RelayCallService.callSlotInitialState(encrypted: true),
-        ]
-        request.powerLevelContentOverride = [
-            "events": .object(["org.matrix.msc3401.call.member": .int(0)])
         ]
         let roomId = try await client.createRoom(request)
         if let selfId = client.userId {
