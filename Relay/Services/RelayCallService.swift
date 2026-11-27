@@ -31,6 +31,9 @@ final class RelayCallService {
     /// Rechecked on demand (see `supportIsFresh`), so a homeserver that
     /// gains support while Relay runs is noticed without a relaunch.
     private var support: (supported: Bool, checkedAt: Date)?
+    /// The support check in flight, shared so concurrent availability
+    /// checks issue one `/versions` + capabilities pair, not one each.
+    private var supportCheck: Task<Bool, Never>?
 
     init(client: MatrixClient) {
         self.client = client
@@ -43,9 +46,18 @@ final class RelayCallService {
             store: RelayRTCSlotStore(reader: reader, writer: writer))
     }
 
-    /// Stop reading slots after the store is discarded.
+    /// Stop reading slots after the store is discarded, and forget the
+    /// server-support verdict.
     func detachStore() {
         slotLoader = nil
+        stop()
+    }
+
+    /// Cancel in-flight work when the session ends.
+    func stop() {
+        support = nil
+        supportCheck?.cancel()
+        supportCheck = nil
     }
 
     /// The open `m.call#room` slot for `initial_state` (MSC4196), with
@@ -74,15 +86,31 @@ final class RelayCallService {
     /// Whether the homeserver supports stable MatrixRTC, refetching
     /// `/versions` and capabilities together when the cached verdict is
     /// stale. Either fetch failing reads as unsupported, rechecked soon.
+    /// Requests happen only here, on demand: at most one pair per minute
+    /// while unsupported and one per hour while supported, however many
+    /// callers ask at once.
     private func serverSupported() async -> Bool {
         if Self.supportIsFresh(support, now: .now), let support {
             return support.supported
         }
-        async let capabilities = try? client.auth.capabilities()
-        let versions = await client.refreshServerVersions()
-        let supported = RTCServerSupport.isSupported(
-            versions: versions, capabilities: await capabilities)
-        support = (supported, .now)
+        if let supportCheck {
+            return await supportCheck.value
+        }
+        let client = client
+        let check = Task { @MainActor in
+            async let capabilities = try? client.auth.capabilities()
+            let versions = await client.refreshServerVersions()
+            return RTCServerSupport.isSupported(
+                versions: versions, capabilities: await capabilities)
+        }
+        supportCheck = check
+        let supported = await check.value
+        // `stop()` during the check cleared the shared task; don't record
+        // a verdict for a session that has ended.
+        if supportCheck == check {
+            support = (supported, .now)
+            supportCheck = nil
+        }
         return supported
     }
 

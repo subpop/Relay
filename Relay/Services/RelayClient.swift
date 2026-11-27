@@ -601,6 +601,7 @@ final class RelayClient {
         verificationService?.stop()
         verificationService = nil
         roomOperations = nil
+        callService?.stop()
         callService = nil
         authState = .loggedOut
         remoteSignOutNoticed = false
