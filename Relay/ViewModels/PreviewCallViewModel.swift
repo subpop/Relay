@@ -40,7 +40,7 @@ final class PreviewCallViewModel: CallViewModelProtocol {
     ]
     var selectedAudioInputID: String? = "builtin-mic"
 
-    func connect(url: String, token: String, sfuServiceURL: String) async throws {
+    func connect() async throws {
         state = .connecting
         try? await Task.sleep(for: .milliseconds(800))
         isLocalCameraEnabled = true

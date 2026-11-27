@@ -1617,37 +1617,30 @@ final class RelayClient {
             roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
     }
 
-    /// Joins the MatrixRTC call in `roomId` and returns a LiveKit-backed
-    /// view model for it.
-    ///
-    /// Publishes our `m.call.member` state event and mints SFU credentials
-    /// before returning; the caller drives `connect(url:token:sfuServiceURL:)`
-    /// with the credentials from the join. Membership failures propagate to
-    /// the caller — most commonly M_FORBIDDEN when the room's power levels
-    /// don't let ordinary members send `m.call.member` (Relay-created rooms
-    /// set the override at creation).
+    /// A view model for a MatrixRTC call in `roomId`. Joining happens in
+    /// `CallViewModel.connect()`, which subscribes to the coordinator's
+    /// events before joining so no key or snapshot is missed.
     func prepareCall(roomId: String) async throws -> CallViewModel {
-        guard let client else { throw RelayError.notLoggedIn }
+        guard let callService, let userId = client?.userId else { throw RelayError.notLoggedIn }
         let matrixRoomId = RoomId(unchecked: roomId)
-        let session = RTCCallSession(client: client)
-        let joined: JoinedCall
-        do {
-            joined = try await session.join(roomId: matrixRoomId)
-        } catch {
-            RelayLog.calls.error(
-                "Call join failed room=\(roomId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
-            throw error
-        }
-        guard let userId = client.userId else { throw RelayError.notLoggedIn }
-        let deviceId = await client.session.deviceId
-        let isEncrypted = storedRoom(matrixRoomId)?.isEncrypted ?? false
+        let application = CallViewModel.initialApplication
+        let coordinator = try await callService.makeCoordinator(
+            roomId: matrixRoomId, application: application,
+            refreshMembers: { [weak self] roomId in
+                await self?.refreshRoomMembers(roomId: roomId)
+            })
         return CallViewModel(
-            session: session,
-            joined: joined,
+            coordinator: coordinator,
+            application: application,
             roomId: roomId,
-            isRoomEncrypted: isEncrypted,
+            isRoomEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false,
             localUserId: userId.value,
-            localDeviceId: deviceId.value)
+            displayName: { [weak self] user in
+                self?.storedRoom(matrixRoomId)?.memberDetails[user]?.displayname
+            },
+            onEnd: { [weak self] in
+                self?.callService?.endCall(roomId: matrixRoomId)
+            })
     }
 
     // MARK: - Room Administration
@@ -2886,6 +2879,7 @@ final class RelayClient {
             "joined rooms \(delta.joined.count)")
         defer { syncSignposter.endInterval("handleSyncDelta", state) }
         syncStats.record(delta: delta)
+        callService?.refreshActiveCall(changedRooms: delta.joined.keys)
         // The writer's change stream refreshes room snapshots; revisions
         // wake timelines independently of that work.
         for roomId in delta.joined.keys {

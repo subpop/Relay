@@ -29,6 +29,10 @@ final class RelayCallService {
     private var slotLoader: RTCSlotLoader?
     /// Records slots this client sends ahead of their sync echo.
     private var writer: MatrixStoreWriter?
+    private var reader: MatrixStoreReader?
+    /// The call in progress, refreshed after each sync touching its room
+    /// so memberships, slots, and keys stay current.
+    private var activeCall: (roomId: RoomId, coordinator: RTCCallCoordinator)?
     /// The last MatrixRTC server-support verdict and when it was reached.
     /// Rechecked on demand (see `supportIsFresh`), so a homeserver that
     /// gains support while Relay runs is noticed without a relaunch.
@@ -44,6 +48,7 @@ final class RelayCallService {
     /// Start reading slots from the session's store.
     func attachStore(reader: MatrixStoreReader, writer: MatrixStoreWriter) {
         self.writer = writer
+        self.reader = reader
         slotLoader = RTCSlotLoader(
             roomState: client.roomState,
             store: RelayRTCSlotStore(reader: reader, writer: writer))
@@ -54,11 +59,13 @@ final class RelayCallService {
     func detachStore() {
         slotLoader = nil
         writer = nil
+        reader = nil
         stop()
     }
 
     /// Cancel in-flight work when the session ends.
     func stop() {
+        activeCall = nil
         support = nil
         supportCheck?.cancel()
         supportCheck = nil
@@ -70,6 +77,43 @@ final class RelayCallService {
         let slot = CallApplication.openSlot(encryptedRoom: encrypted)
         return InitialStateEvent(
             type: RTCIdentifier.slotEventType, stateKey: slot.slotId, content: slot.content)
+    }
+
+    /// A coordinator for a MatrixRTC call in `roomId`, over the
+    /// normalized store (slots via the slot loader, memberships from the
+    /// sticky-event map, room membership and encryption from stored
+    /// state), with timings capped by the server's delayed-event limit.
+    /// It becomes the active call, refreshed by `refreshActiveCall`.
+    func makeCoordinator(
+        roomId: RoomId, application: CallApplication,
+        refreshMembers: @escaping @Sendable (RoomId) async -> Void
+    ) async throws -> RTCCallCoordinator {
+        guard let userId = client.userId, let reader, let slotLoader else {
+            throw RelayError.notLoggedIn
+        }
+        let maxDelayMs = (try? await client.auth.capabilities())?.delayedEvents?.maxDelayMs
+        let source = RelayRTCSessionSource(
+            reader: reader, slots: slotLoader, refreshMembersAction: refreshMembers)
+        let coordinator = RTCCallCoordinator(
+            client: client,
+            configuration: .init(
+                roomId: roomId, ownUserId: userId, application: application,
+                membershipTiming: .capped(maxDelayMs: maxDelayMs),
+                delegatedLeaveDelayMs: RTCSlotMembership.Delegation.cappedDelay(maxDelayMs: maxDelayMs)),
+            source: source)
+        activeCall = (roomId, coordinator)
+        return coordinator
+    }
+
+    /// Forget the active call in `roomId` once it ends.
+    func endCall(roomId: RoomId) {
+        if activeCall?.roomId == roomId { activeCall = nil }
+    }
+
+    /// Refresh the active call when a sync touched its room.
+    func refreshActiveCall(changedRooms: some Collection<RoomId>) {
+        guard let activeCall, changedRooms.contains(activeCall.roomId) else { return }
+        Task { await activeCall.coordinator.refresh() }
     }
 
     /// Enable calls in `roomId` by opening its `m.call#room` slot, with

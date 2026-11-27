@@ -22,19 +22,16 @@ import SwiftUI
 
 /// A concrete ``CallViewModelProtocol`` implementation backed by the LiveKit Swift SDK.
 ///
-/// ``CallViewModel`` owns a `LiveKit.Room` instance and bridges its delegate callbacks
-/// into ``@Observable`` state for SwiftUI consumption.
+/// MatrixRTC (the `m.call` slot membership, SFU tokens, and `m.per_member`
+/// keys) is run by the ``RTCCallCoordinator`` passed at init; this object
+/// handles media. It publishes on one LiveKit room (our SFU) and, per
+/// MSC4195, subscribes to a further room on each SFU another member
+/// publishes on, installing the coordinator's keys into every room.
 ///
-/// MatrixRTC signaling (membership publish/refresh/leave, SFU credentials, and
-/// E2EE key distribution) is handled by the ``RTCCallSession`` passed at init —
-/// our membership is published before this object is created (see
-/// `RelayClient.prepareCall`), so `connect(url:token:sfuServiceURL:)` only
-/// attaches to LiveKit, installs keys, and starts media.
-///
-/// The inner ``Delegate`` class implements `RoomDelegate` and dispatches all callbacks
-/// onto the main actor via `Task { @MainActor in … }` so that UI state mutations are
-/// always performed on the correct actor without requiring LiveKit itself to be
-/// `@MainActor`-aware.
+/// The inner ``Delegate`` class implements `RoomDelegate` for all rooms and
+/// dispatches callbacks onto the main actor via `Task { @MainActor in … }`
+/// so that UI state mutations are always performed on the correct actor
+/// without requiring LiveKit itself to be `@MainActor`-aware.
 @Observable
 @MainActor
 final class CallViewModel: CallViewModelProtocol {
@@ -116,36 +113,35 @@ final class CallViewModel: CallViewModelProtocol {
     /// with Element Call will fail.
     @ObservationIgnored
     private var hkdfKeyProviderInstalled: Bool = false
-    /// The local participant's current encryption key (raw 16 bytes).
+    /// Runs the MatrixRTC side of the call: membership, SFU tokens, keys.
     @ObservationIgnored
-    private var localEncryptionKey: Data?
-    /// The current key index (0-255, wraps around on ratchet).
+    private let coordinator: RTCCallCoordinator
+    /// Our `m.call` settings, re-sent when the camera toggles (intent).
     @ObservationIgnored
-    private var localKeyIndex: Int = 0
-    /// MatrixRTC signaling session. Owns membership refresh, credential
-    /// exchange state, and the key distributor.
+    private var callApplication: CallApplication
+    /// The latest members and SFU connections from the coordinator.
     @ObservationIgnored
-    private let session: RTCCallSession
-    /// Our published call membership, refreshed periodically while connected.
+    private var snapshot: RTCCallSnapshot?
+    /// Subscribe-only rooms on other members' SFUs, keyed by SFU URL.
     @ObservationIgnored
-    private var membership: CallMembership
-    /// Delayed-leave event ID scheduled at join, cancelled on clean leave.
+    private var subscriptionRooms: [URL: LiveKit.Room] = [:]
     @ObservationIgnored
-    private var leaveDelayId: String?
-    /// SFU credentials minted at join. `CallManager.startCall` passes these
-    /// to `connect(url:token:sfuServiceURL:)`; the manual join form in
-    /// `CallView` supplies its own.
+    private var subscriptionKeyProviders: [URL: BaseKeyProvider] = [:]
+    /// Remote keys received so far, by `identity|index`, replayed into the
+    /// key providers of rooms joined later. Memory only.
     @ObservationIgnored
-    let credentials: LiveKitCredentials
-    /// Periodic refresh of our `m.call.member` state event so peers don't
-    /// expire our membership while the call is in progress. Element Call's
-    /// `MatrixRTCSession` does the equivalent.
+    private var remoteKeys: [String: RTCMediaKey] = [:]
+    /// Our active media key; media is not published before it is installed.
     @ObservationIgnored
-    private var heartbeatTask: Task<Void, Never>?
-    /// Consumes inbound `io.element.call.encryption_keys` to-device messages
-    /// and installs them in the key provider.
+    private var ownKey: RTCMediaKey?
     @ObservationIgnored
-    private var keyPumpTask: Task<Void, Never>?
+    private var eventsTask: Task<Void, Never>?
+    /// Matrix display name for a member's user ID.
+    @ObservationIgnored
+    private let displayName: @MainActor (UserId) -> String?
+    /// Called once the call has ended, however it ended.
+    @ObservationIgnored
+    private let onEnd: @MainActor () -> Void
 
     // MARK: - Live Captions
 
@@ -230,266 +226,117 @@ final class CallViewModel: CallViewModelProtocol {
     /// volatile revision needs it.
     private static let captionHistoryMaxChars: Int = 168
 
-    /// Interval at which our call-member event is re-sent. Our `expires`
-    /// field is 4 hours; refreshing every 30 minutes keeps a generous
-    /// safety margin against missed sends.
-    private static let heartbeatInterval: Duration = .seconds(30 * 60)
-
     /// The Matrix room ID for this call, used for signaling and log context.
     @ObservationIgnored
     private let roomID: String
-    /// Local Matrix user/device IDs, for key-identity derivation and diagnostics.
+    /// Our Matrix user ID, for diagnostics.
     @ObservationIgnored
     private let localUserId: String
-    @ObservationIgnored
-    private let localDeviceId: String
 
     /// Whether this call uses LiveKit-level E2EE (GCM frame encryption).
     /// Mirrors the Matrix room's encryption state.
     private let isE2eeEnabled: Bool
 
-    /// Creates a call view model for an already-joined call.
+    /// The `m.call` settings a call starts with: video intent (the camera
+    /// starts on) and the ability to render both media kinds.
+    static let initialApplication = CallApplication(
+        intent: .video,
+        capabilities: [CallApplication.Capability.renderAudio, CallApplication.Capability.renderVideo])
+
+    /// Creates a call view model; ``connect()`` joins the call.
     ///
     /// - Parameters:
-    ///   - session: The MatrixRTC signaling session.
-    ///   - joined: The join result — our membership, SFU credentials, and
-    ///     scheduled delayed-leave ID.
+    ///   - coordinator: Runs MatrixRTC for the call (not yet joined).
+    ///   - application: The `m.call` settings the coordinator joins with.
     ///   - roomId: The Matrix room ID string.
-    ///   - isRoomEncrypted: Whether the Matrix room has encryption enabled.
-    ///     When `true`, LiveKit-level GCM frame encryption + key exchange is enabled.
-    ///   - localUserId: Our Matrix user ID, for key-identity derivation.
-    ///   - localDeviceId: Our Matrix device ID, for key-identity derivation.
+    ///   - isRoomEncrypted: Whether the Matrix room is encrypted, which turns
+    ///     on LiveKit frame encryption with keys from the coordinator.
+    ///   - localUserId: Our Matrix user ID, for diagnostics.
+    ///   - displayName: Matrix display name lookup for call members.
+    ///   - onEnd: Called once the call ends.
     init(
-        session: RTCCallSession,
-        joined: JoinedCall,
+        coordinator: RTCCallCoordinator,
+        application: CallApplication,
         roomId: String,
         isRoomEncrypted: Bool,
         localUserId: String,
-        localDeviceId: String
+        displayName: @escaping @MainActor (UserId) -> String?,
+        onEnd: @escaping @MainActor () -> Void
     ) {
         LiveKitLogBridgeInstaller.install()
-        self.session = session
-        self.membership = joined.membership
-        self.leaveDelayId = joined.leaveDelayId
-        self.credentials = joined.credentials
+        self.coordinator = coordinator
+        self.callApplication = application
         self.roomID = roomId
         self.isE2eeEnabled = isRoomEncrypted
         self.localUserId = localUserId
-        self.localDeviceId = localDeviceId
+        self.displayName = displayName
+        self.onEnd = onEnd
 
         let delegate = Delegate(viewModel: self)
         self.delegate = delegate
         room.add(delegate: delegate)
 
         if isRoomEncrypted {
-            // Per-participant key provider: each participant has their own key.
-            // Match Element Call's MatrixKeyProvider configuration so the JS
-            // LiveKit E2EE worker doesn't exhaust its ratchet window trying to
-            // decrypt our frames. Swift BaseKeyProvider defaults are
-            // ratchetWindowSize: 0, keyRingSize: 16; Element Call uses 10/256.
-            //
-            // Additionally: swap in an HKDF-SHA256-backed key provider. The
-            // LiveKit Swift SDK's default path constructs the ObjC provider
-            // with PBKDF2 (libwebrtc's default), but Element Call /
-            // livekit-client JS derives the AES-GCM key with HKDF from the
-            // same raw IKM — so the two sides produce different AES keys from
-            // matching fingerprints, and every frame's auth tag fails on the
-            // peer. See CallE2EE.makeHKDFKeyProvider for details.
-            let result = CallE2EE.makeHKDFKeyProvider(
-                ratchetWindowSize: 10,
-                keyRingSize: 256
-            )
+            let result = Self.makeKeyProvider()
             self.keyProvider = result.provider
             self.hkdfKeyProviderInstalled = result.hkdfInstalled
         }
     }
 
+    /// A per-participant key provider matching MSC4195: HKDF-SHA256 key
+    /// derivation (LiveKit's Swift default is PBKDF2, which peers would
+    /// not match), a 256-entry keyring for the 0–255 key indices, and the
+    /// default `LKFrameEncryptionKey` ratchet salt.
+    private static func makeKeyProvider() -> (provider: BaseKeyProvider, hkdfInstalled: Bool) {
+        let result = CallE2EE.makeHKDFKeyProvider(ratchetWindowSize: 10, keyRingSize: 256)
+        return (result.provider, result.hkdfInstalled)
+    }
+
     // MARK: - CallViewModelProtocol
 
-    func connect(url: String, token: String, sfuServiceURL: String = "") async throws {
+    func connect() async throws {
         state = .connecting
-        connectingPhase = "Joining call server…"
+        connectingPhase = "Joining call…"
         RelayLog.calls.info(
             "Connecting to call E2EE=\(self.isE2eeEnabled ? "enabled" : "disabled", privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
         )
+        // Subscribe before joining: the coordinator activates our first
+        // key during the join.
+        let events = await coordinator.events()
+        eventsTask = Task { [weak self] in
+            for await event in events {
+                await self?.handle(event)
+            }
+        }
+        var leaveCode = CallApplication.LeaveCode.transportError
         do {
-            // Microphone publish is deferred until AFTER the local E2EE key
-            // has been installed and distributed to peers. If we let
-            // LiveKit auto-publish the mic at connect time, the first
-            // audio frames hit the SFU before peers receive our key —
-            // their frame cryptor then ratchets past its window and
-            // poisons the key slot.
-            let connectOpts = ConnectOptions(
-                autoSubscribe: true,
-                enableMicrophone: false
-            )
-
-            // Enable LiveKit-level GCM frame encryption only for encrypted Matrix
-            // rooms. Element Call also uses LiveKit E2EE (SFrame) for encrypted
-            // rooms and no encryption for unencrypted rooms.
-            let encryptionOpts: EncryptionOptions? = keyProvider.map {
-                EncryptionOptions(keyProvider: $0, encryptionType: .gcm)
+            let snapshot = try await coordinator.join()
+            self.snapshot = snapshot
+            guard let publishing = snapshot.connections.first(where: \.isPublishing) else {
+                throw CallViewModelError.noPublishingConnection
             }
-            if isE2eeEnabled {
-                let kdfDetail = hkdfKeyProviderInstalled
-                    ? "HKDF-SHA256 key derivation active (Element Call interop path)."
-                    : "WARNING: HKDF swap failed — using default PBKDF2. Element Call peers will produce different AES keys from the same IKM and frames will fail to decrypt."
-                if hkdfKeyProviderInstalled {
-                    RelayLog.calls.debug("LiveKit E2EE enabled: GCM frame encryption active. \(kdfDetail, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
-                } else {
-                    RelayLog.calls.warning("LiveKit E2EE enabled: GCM frame encryption active. \(kdfDetail, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
-                }
-            } else {
-                RelayLog.calls.debug(
-                    "LiveKit E2EE disabled: unencrypted Matrix room, frames sent in the clear to the SFU room=\(self.roomID, privacy: .private(mask: .hash))"
-                )
+            connectingPhase = "Joining call server…"
+            if isE2eeEnabled, !hkdfKeyProviderInstalled {
+                RelayLog.calls.warning(
+                    "LiveKit E2EE: HKDF swap failed, using PBKDF2; peers will derive different frame keys room=\(self.roomID, privacy: .private(mask: .hash))")
             }
-            let roomOpts = RoomOptions(
-                defaultVideoPublishOptions: VideoPublishOptions(
-                    preferredCodec: .vp8
-                ),
-                defaultAudioPublishOptions: AudioPublishOptions(
-                    dtx: true,
-                    red: false
-                ),
-                adaptiveStream: true,
-                dynacast: true,
-                encryptionOptions: encryptionOpts
-            )
+            // Microphone publish waits until our key is installed: frames
+            // reaching peers before it would be undecryptable.
             try await room.connect(
-                url: url,
-                token: token,
-                connectOptions: connectOpts,
-                roomOptions: roomOpts
-            )
-            connectingPhase = "Preparing encryption…"
+                url: publishing.sfu.url.absoluteString,
+                token: publishing.token,
+                connectOptions: ConnectOptions(autoSubscribe: true, enableMicrophone: false),
+                roomOptions: Self.roomOptions(keyProvider: keyProvider))
             localParticipantID = room.localParticipant.identity?.stringValue
-            RelayLog.calls.debug(
-                "Connected to LiveKit localIdentity=\(self.localParticipantID ?? "unknown", privacy: .private(mask: .hash)) room=\(self.roomID, privacy: .private(mask: .hash))"
-            )
-
-            // CRITICAL: Register the local E2EE key in the keyProvider
-            // BEFORE publishing any media tracks. LiveKit begins encrypting
-            // frames the instant `setCamera(enabled: true)` attaches the
-            // track, so if the key isn't installed yet the first batch of
-            // frames is encrypted with nothing the remote peer can decrypt —
-            // and the peer's video decoder stalls on that first undecodable
-            // frame, resulting in perpetual black video.
-            //
-            // Key under the identity LiveKit assigned us (the JWT `sub`
-            // claim). The cryptor routes frames to remote peers' decoders
-            // using the *same* identity string LiveKit hands the SFU, so
-            // registering under the matrix-shaped `<user>:<device>` silently
-            // misroutes outbound frames on v2.
-            if self.isE2eeEnabled, let keyProvider = self.keyProvider {
-                let key = CallKeyDistributor.generateKey()
-                self.localEncryptionKey = key
-                // Diagnostic: warn when the LiveKit-assigned identity
-                // doesn't match the legacy matrix shape
-                // (`${sender}:${device_id}`). Normally the credential path
-                // keeps us on a known shape and this is silent; if it fires
-                // we've landed on the v2 hash identity — outbound frames
-                // still route correctly (we key under the LiveKit identity),
-                // but peers must compute the same identity from our
-                // `m.call.member` event to install our key for inbound.
-                let matrixSidIdentity = "\(localUserId):\(localDeviceId)"
-                if let livekitIdentity = self.localParticipantID,
-                    livekitIdentity != matrixSidIdentity {
-                    RelayLog.calls.debug(
-                        "LiveKit identity differs from legacy shape livekit=\(livekitIdentity, privacy: .private(mask: .hash)) legacy=\(matrixSidIdentity, privacy: .private(mask: .hash)) room=\(self.roomID, privacy: .private(mask: .hash))"
-                    )
-                }
-                let keyIndex = self.localKeyIndex
-                guard let livekitIdentity = self.localParticipantID, !livekitIdentity.isEmpty else {
-                    RelayLog.calls.error(
-                        "LiveKit assigned no local identity: cannot install local E2EE key, outbound frames will be undecodable room=\(self.roomID, privacy: .private(mask: .hash))"
-                    )
-                    throw CallViewModelError.missingLocalParticipantIdentity
-                }
-                let setKeyFailure = CallE2EE.setRawKey(
-                    key,
-                    on: keyProvider,
-                    participantId: livekitIdentity,
-                    index: Int32(keyIndex)
-                )
-                let failureNote = setKeyFailure.map { " setRawKey failure: \($0)." } ?? ""
-                if setKeyFailure == nil {
-                    RelayLog.calls.debug("Local E2EE key installed index=\(keyIndex, privacy: .public) participantId=\(livekitIdentity, privacy: .private(mask: .hash)). Frame cryptor will use this key for outbound frames before camera/mic publish.\(failureNote, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))")
-                } else {
-                    RelayLog.calls.error("Local E2EE key installed index=\(keyIndex, privacy: .public) participantId=\(livekitIdentity, privacy: .private(mask: .hash)). Frame cryptor will use this key for outbound frames before camera/mic publish.\(failureNote, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))")
-                }
+            if isE2eeEnabled {
+                connectingPhase = "Preparing encryption…"
+                try await waitForOwnKey()
+                applySenderKeyIndex()
             }
+            await reconcileSubscriptions()
 
-            // Our membership was published at join time (before this view
-            // model existed). Start the heartbeat so peers don't expire us,
-            // and — for encrypted rooms — start consuming inbound keys and
-            // distribute our key to current members BEFORE publishing media.
-            // LiveKit begins encrypting the instant `setCamera(enabled:
-            // true)` attaches the track; if frames reach peers before our
-            // key does, their frame cryptor ratchets in the dark, blows
-            // through its `ratchetWindowSize` (10) worth of failures, and
-            // poisons the slot so our late-arriving key is rejected even
-            // though the raw IKM is correct.
-            connectingPhase = "Announcing presence to the room…"
-            self.heartbeatTask = Self.startHeartbeat(
-                session: session,
-                roomId: roomID,
-                membership: membership
-            )
-
-            if self.isE2eeEnabled, let keyProvider = self.keyProvider {
-                // Inbound keys: install under the identity the sender's
-                // distributor registered (hashed or legacy form). Our own
-                // key also loops back through here — reinstalling identical
-                // bytes under the same identity is a harmless no-op.
-                let keyStream = await session.keys.keyUpdates()
-                self.keyPumpTask = Task { [weak self] in
-                    for await update in keyStream {
-                        guard let self else { return }
-                        guard update.roomId.value == self.roomID else { continue }
-                        let failure = CallE2EE.setRawKey(
-                            update.key.key,
-                            on: keyProvider,
-                            participantId: update.key.identity,
-                            index: Int32(update.key.index)
-                        )
-                        if let failure {
-                            RelayLog.calls.warning(
-                                "Inbound E2EE key install failed identity=\(update.key.identity, privacy: .private(mask: .hash)) index=\(update.key.index, privacy: .public): \(failure, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
-                            )
-                        }
-                    }
-                }
-                // Pump decrypted to-device batches into the distributor's store.
-                Task.detached { [session] in
-                    await session.keys.pumpToDevice()
-                }
-
-                if let localKey = self.localEncryptionKey {
-                    connectingPhase = "Distributing encryption keys…"
-                    do {
-                        let members = try await session.memberships(roomId: RoomId(unchecked: roomID))
-                        let targetList = members.map(\.userId.value).sorted().joined(separator: ", ")
-                        RelayLog.calls.debug(
-                            "Distributing E2EE key to \(members.count, privacy: .public) member(s) before media publish recipients=\(targetList.isEmpty ? "(none)" : targetList, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
-                        )
-                        try await session.keys.distribute(
-                            roomId: RoomId(unchecked: roomID),
-                            memberships: members,
-                            membershipID: membership.membershipID,
-                            index: localKeyIndex,
-                            key: localKey
-                        )
-                    } catch {
-                        RelayLog.calls.warning(
-                            "E2EE key distribution failed: peers will see missing_key and our media will appear as black tiles to them. Error: \(error.localizedDescription, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
-                        )
-                    }
-                }
-            }
-
-            // Key is now installed locally and (best-effort) distributed to
-            // any existing call participants. Safe to publish media.
+            connectingPhase = "Starting camera & microphone…"
+            leaveCode = CallApplication.LeaveCode.mediaError
             connectingPhase = "Starting camera & microphone…"
             await refreshCameras()
             // Prefer the last-used camera if it's still present; otherwise let
@@ -527,7 +374,7 @@ final class CallViewModel: CallViewModelProtocol {
             syncParticipants(trackChanged: true)
 
             RelayLog.calls.info(
-                "Connected to call existingRemoteParticipants=\(self.room.remoteParticipants.count, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
+                "Connected to call SFUs=\(1 + self.subscriptionRooms.count, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
             )
         } catch {
             // The native WebRTC audio engine returns -9000
@@ -540,14 +387,135 @@ final class CallViewModel: CallViewModelProtocol {
             } else {
                 message = error.localizedDescription
             }
-
             state = .failed(message)
             connectingPhase = nil
             RelayLog.calls.error(
                 "Call connection failed: \(error.localizedDescription, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
             )
+            await coordinator.leave(reason: RTCLeaveReason(code: leaveCode))
+            await tearDown()
             throw error
         }
+    }
+
+    // MARK: - Coordinator events
+
+    private func handle(_ event: RTCCallEvent) async {
+        switch event {
+        case .updated(let snapshot):
+            self.snapshot = snapshot
+            await reconcileSubscriptions()
+            syncParticipants(trackChanged: true)
+        case .key(.ownKeyActivated(let key)):
+            ownKey = key
+            install(key, on: keyProvider)
+            applySenderKeyIndex()
+        case .key(.remoteKey(let key)):
+            remoteKeys["\(key.identity)|\(key.index)"] = key
+            install(key, on: keyProvider)
+            for provider in subscriptionKeyProviders.values { install(key, on: provider) }
+        case .ended(let end):
+            // Only a live call is ended from here: our own hang-up already
+            // moved to `.disconnected`, and a failed connect to `.failed`.
+            guard state == .connected || state == .connecting else { return }
+            switch end {
+            case .left(_, let code) where code == RTCLeaveReason.Code.slotClosed:
+                state = .failed("Calls were turned off in this room.")
+            case .lost:
+                state = .failed("You were disconnected from the call.")
+            default:
+                state = .disconnected
+            }
+            await tearDown()
+        }
+    }
+
+    private func install(_ key: RTCMediaKey, on provider: BaseKeyProvider?) {
+        guard let provider else { return }
+        if let failure = CallE2EE.setRawKey(
+            key.key, on: provider, participantId: key.identity, index: Int32(key.index)) {
+            RelayLog.calls.warning(
+                "E2EE key install failed index=\(key.index, privacy: .public): \(failure, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))")
+        }
+    }
+
+    /// Encrypt our outgoing frames with the active key's index.
+    private func applySenderKeyIndex() {
+        guard let ownKey, let manager = room.e2eeManager else { return }
+        if let identity = room.localParticipant.identity?.stringValue, identity != ownKey.identity {
+            RelayLog.calls.error(
+                "LiveKit identity differs from our MatrixRTC identity; peers cannot map our media room=\(self.roomID, privacy: .private(mask: .hash))")
+        }
+        if !CallE2EE.setSenderKeyIndex(Int32(ownKey.index), in: manager, localIdentity: ownKey.identity) {
+            RelayLog.calls.error(
+                "Could not set the sender key index; key rotation will not take effect room=\(self.roomID, privacy: .private(mask: .hash))")
+        }
+    }
+
+    /// Wait for the coordinator to activate our first key, which it does
+    /// during the join. Fails rather than publishing unencrypted media.
+    private func waitForOwnKey() async throws {
+        for _ in 0..<50 where ownKey == nil {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard ownKey != nil else { throw CallViewModelError.missingLocalKey }
+    }
+
+    /// Connect to each other SFU members publish on (subscribe only) and
+    /// leave SFUs no one publishes on any more.
+    private func reconcileSubscriptions() async {
+        guard let snapshot, room.connectionState == .connected, let delegate else { return }
+        let wanted = Dictionary(
+            snapshot.connections.filter { !$0.isPublishing }.map { ($0.sfu.url, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for (url, subscription) in subscriptionRooms where wanted[url] == nil {
+            subscriptionRooms[url] = nil
+            subscriptionKeyProviders[url] = nil
+            await subscription.disconnect()
+        }
+        for (url, connection) in wanted where subscriptionRooms[url] == nil {
+            let subscription = LiveKit.Room()
+            subscription.add(delegate: delegate)
+            let provider = isE2eeEnabled ? Self.makeKeyProvider().provider : nil
+            for key in remoteKeys.values { install(key, on: provider) }
+            subscriptionRooms[url] = subscription
+            subscriptionKeyProviders[url] = provider
+            do {
+                try await subscription.connect(
+                    url: connection.sfu.url.absoluteString,
+                    token: connection.token,
+                    connectOptions: ConnectOptions(autoSubscribe: true, enableMicrophone: false),
+                    roomOptions: Self.roomOptions(keyProvider: provider))
+            } catch {
+                RelayLog.calls.warning(
+                    "Could not subscribe on a member's SFU; their media is unavailable: \(error.localizedDescription, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))")
+                subscriptionRooms[url] = nil
+                subscriptionKeyProviders[url] = nil
+            }
+        }
+        syncParticipants(trackChanged: true)
+    }
+
+    private static func roomOptions(keyProvider: BaseKeyProvider?) -> RoomOptions {
+        RoomOptions(
+            defaultVideoPublishOptions: VideoPublishOptions(preferredCodec: .vp8),
+            defaultAudioPublishOptions: AudioPublishOptions(dtx: true, red: false),
+            adaptiveStream: true,
+            dynacast: true,
+            encryptionOptions: keyProvider.map { EncryptionOptions(keyProvider: $0, encryptionType: .gcm) })
+    }
+
+    private func tearDown() async {
+        eventsTask?.cancel()
+        eventsTask = nil
+        ownKey = nil
+        remoteKeys.removeAll()
+        let subscriptions = Array(subscriptionRooms.values)
+        subscriptionRooms.removeAll()
+        subscriptionKeyProviders.removeAll()
+        for subscription in subscriptions { await subscription.disconnect() }
+        await room.disconnect()
+        onEnd()
     }
 
     func disconnect() async {
@@ -563,65 +531,19 @@ final class CallViewModel: CallViewModelProtocol {
         isLocalMicrophoneEnabled = false
         localParticipantID = nil
         videoViewCache.removeAll()
-        localEncryptionKey = nil
-        localKeyIndex = 0
         // Stop all captions before LiveKit unsubscribes the audio tracks
         // from under us — the renderers must be removed first.
         await stopAllCaptionTranscribers()
         isCaptionsEnabled = false
 
-        // Stop the heartbeat first so it can't race the leave event and
-        // accidentally re-publish a fresh membership while we're tearing down.
-        heartbeatTask?.cancel()
-        heartbeatTask = nil
-        keyPumpTask?.cancel()
-        keyPumpTask = nil
-
-        // Proper cleanup: clear our `m.call.member` content so peers
-        // see us leave immediately (otherwise they wait up to `expires`
-        // ms — 4 hours — before treating us as gone). Best-effort, capped
-        // by a short timeout so the UI never beach-balls if the homeserver
-        // is slow to respond.
-        let session = self.session
-        let roomId = self.roomID
-        let delayId = self.leaveDelayId
+        // Leave the slot so peers see us go at once (the delayed leave
+        // would otherwise fire later). Capped so a slow homeserver never
+        // stalls the UI; the leave continues in the background.
+        let coordinator = self.coordinator
         await Self.runWithTimeout(seconds: 2) {
-            try? await session.leave(roomId: RoomId(unchecked: roomId), delayId: delayId)
+            await coordinator.leave()
         }
-
-        await room.disconnect()
-    }
-
-    /// Re-sends our call-member state event on a fixed interval until cancelled.
-    /// Detached from `self` so the loop body has no actor hop.
-    nonisolated private static func startHeartbeat(
-        session: RTCCallSession,
-        roomId: String,
-        membership: CallMembership
-    ) -> Task<Void, Never> {
-        Task.detached(priority: .background) {
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: heartbeatInterval)
-                } catch {
-                    return  // cancelled
-                }
-                if Task.isCancelled { return }
-                do {
-                    try await session.refresh(
-                        roomId: RoomId(unchecked: roomId),
-                        membership: membership
-                    )
-                } catch {
-                    let description = error.localizedDescription
-                    await MainActor.run {
-                        RelayLog.calls.warning(
-                            "Call membership heartbeat refresh failed: other participants may treat us as having left when our event expires. Error: \(description, privacy: .private) room=\(roomId, privacy: .private(mask: .hash))"
-                        )
-                    }
-                }
-            }
-        }
+        await tearDown()
     }
 
     /// Runs `work` and returns when it completes or after `seconds`,
@@ -652,6 +574,11 @@ final class CallViewModel: CallViewModelProtocol {
         )
         isLocalCameraEnabled = enabled
         if enabled, selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
+        // MSC4196: the membership's intent follows whether we send video.
+        callApplication.intent = enabled ? .video : .audio
+        let application = callApplication
+        let coordinator = self.coordinator
+        Task { try? await coordinator.update(application: application) }
         if let localID = localParticipantID {
             videoViewCache.removeValue(forKey: localID)
         }
@@ -790,7 +717,7 @@ final class CallViewModel: CallViewModelProtocol {
             // Attach to every currently-subscribed remote audio track. New
             // tracks subscribed after this point are picked up via the
             // didSubscribeTrack delegate callback.
-            for participant in room.remoteParticipants.values {
+            for participant in allRemoteParticipants {
                 guard let identity = participant.identity?.stringValue else { continue }
                 for publication in participant.audioTracks {
                     guard let track = publication.track as? RemoteAudioTrack else { continue }
@@ -850,7 +777,7 @@ final class CallViewModel: CallViewModelProtocol {
         if let ifTrackSid, captionTrackSids[identity] != ifTrackSid { return }
         guard let transcriber = captionTranscribers.removeValue(forKey: identity) else { return }
         captionTrackSids.removeValue(forKey: identity)
-        for participant in room.remoteParticipants.values where participant.identity?.stringValue == identity {
+        for participant in allRemoteParticipants where participant.identity?.stringValue == identity {
             for publication in participant.audioTracks {
                 if let track = publication.track as? RemoteAudioTrack {
                     track.remove(audioRenderer: transcriber)
@@ -885,7 +812,7 @@ final class CallViewModel: CallViewModelProtocol {
     /// that reuses the identity doesn't tear down the freshly-attached
     /// transcriber for the new session.
     private func detachCaptionTranscriberIfGone(identity: String) async {
-        let stillPresent = room.remoteParticipants.values.contains {
+        let stillPresent = allRemoteParticipants.contains {
             $0.identity?.stringValue == identity
         }
         guard !stillPresent else { return }
@@ -990,10 +917,7 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     func videoAspectRatio(for participantID: String) -> CGFloat? {
-        let isLocal = room.localParticipant.identity?.stringValue == participantID
-        let participant: Participant? = isLocal
-            ? room.localParticipant
-            : room.remoteParticipants.values.first { $0.identity?.stringValue == participantID }
+        let participant = self.participant(for: participantID)
 
         guard let publication = participant?.videoTracks.first,
             !publication.isMuted,
@@ -1009,9 +933,7 @@ final class CallViewModel: CallViewModelProtocol {
 
     func makeVideoView(for participantID: String) -> AnyView? {
         let isLocal = room.localParticipant.identity?.stringValue == participantID
-        let participant: Participant? = isLocal
-            ? room.localParticipant
-            : room.remoteParticipants.values.first { $0.identity?.stringValue == participantID }
+        let participant = self.participant(for: participantID)
 
         guard let publication = participant?.videoTracks.first,
             !publication.isMuted,
@@ -1043,70 +965,21 @@ final class CallViewModel: CallViewModelProtocol {
         return view
     }
 
-    // MARK: - E2EE Key Redistribution
-
-    /// Re-sends the local encryption key to all current call members so a
-    /// peer that just joined can decrypt our media.
-    ///
-    /// Re-fetches `m.call.member` state and broadcasts to everyone, matching
-    /// Element Call's `RTCEncryptionManager` behaviour on membership changes —
-    /// slightly inefficient (existing peers receive our key twice) but correct
-    /// on both legacy and v2 identity paths.
-    ///
-    /// The `participantIdentity` parameter is only used for logging.
-    fileprivate func redistributeKey(to participantIdentity: String) {
-        guard let key = localEncryptionKey, isE2eeEnabled else { return }
-        let index = localKeyIndex
-        let session = self.session
-        let roomId = self.roomID
-        let memberID = self.membership.membershipID
-
-        Task {
-            do {
-                let members = try await session.memberships(roomId: RoomId(unchecked: roomId))
-                guard !members.isEmpty else { return }
-                try await session.keys.distribute(
-                    roomId: RoomId(unchecked: roomId),
-                    memberships: members,
-                    membershipID: memberID,
-                    index: index,
-                    key: key
-                )
-            } catch {
-                await MainActor.run {
-                    RelayLog.calls.warning(
-                        "E2EE key redistribution failed trigger=\(participantIdentity, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private) room=\(roomId, privacy: .private(mask: .hash))"
-                    )
-                }
-            }
-        }
-    }
-
-    /// Surfaces a call-membership failure to unified logging. The most
-    /// common failure shape in the wild is M_FORBIDDEN because the room's
-    /// `power_levels.events.org.matrix.msc3401.call.member` defaults to
-    /// `state_default` (50) instead of being explicitly lowered to 0 — when
-    /// hit, peers running Element Call / Element X have no Matrix-level
-    /// record of us joining the call, so they never send us their E2EE key
-    /// and our tiles stay black. Relay-created rooms set the override at
-    /// creation; rooms created elsewhere may not.
-    fileprivate func logCallMembershipFailure(_ error: Error, description: String) {
-        let isPowerLevelDenial = description.contains("M_FORBIDDEN")
-            && description.contains("org.matrix.msc3401.call.member")
-            && description.contains("power")
-        let summary = "Call membership state event rejected"
-        let detail: String
-        if isPowerLevelDenial {
-            detail = "Homeserver returned M_FORBIDDEN: this room requires a higher power level to send `org.matrix.msc3401.call.member`. Ask a room admin to set its required power level to 0 (Relay-created rooms do this automatically). Without this event in room state, other participants can't send you E2EE keys and your tiles will stay black on encrypted calls. Raw error: \(description)"
-        } else {
-            detail = "Without a successful call membership state event, peers can't see you as a call participant and won't send you E2EE keys. Raw error: \(description)"
-        }
-        RelayLog.calls.error(
-            "\(summary, privacy: .private): \(detail, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
-        )
-    }
-
     // MARK: - Participant Sync
+
+    /// Remote participants on every SFU we are connected to.
+    private var allRemoteParticipants: [RemoteParticipant] {
+        Array(room.remoteParticipants.values)
+            + subscriptionRooms.values.flatMap { $0.remoteParticipants.values }
+    }
+
+    /// The participant with `id`: ourselves, else the instance publishing
+    /// media when a member appears on several SFUs.
+    private func participant(for id: String) -> Participant? {
+        if room.localParticipant.identity?.stringValue == id { return room.localParticipant }
+        let matches = allRemoteParticipants.filter { $0.identity?.stringValue == id }
+        return matches.first { !$0.trackPublications.isEmpty } ?? matches.first
+    }
 
     /// Re-syncs the ``participants`` array from the room's remote participants.
     /// - Parameter trackChanged: When `true`, also bumps ``videoTrackRevision``
@@ -1115,13 +988,27 @@ final class CallViewModel: CallViewModelProtocol {
     fileprivate func syncParticipants(trackChanged: Bool = false) {
         if trackChanged { videoTrackRevision += 1 }
 
-        let newParticipants = room.remoteParticipants.values.map { participant in
-            CallParticipant(
-                id: participant.identity?.stringValue ?? participant.sid?.stringValue ?? UUID().uuidString,
-                displayName: participant.name,
+        // A member subscribing on our SFU also appears there without
+        // tracks; prefer the instance that publishes media.
+        var byIdentity: [String: RemoteParticipant] = [:]
+        for participant in allRemoteParticipants {
+            guard let id = participant.identity?.stringValue else { continue }
+            if let existing = byIdentity[id], !existing.trackPublications.isEmpty { continue }
+            byIdentity[id] = participant
+        }
+        let newParticipants = byIdentity.keys.sorted().compactMap { id -> CallParticipant? in
+            guard let participant = byIdentity[id] else { return nil }
+            let member = snapshot?.member(forParticipantIdentity: id)
+            return CallParticipant(
+                id: id,
+                displayName: member.flatMap { displayName($0.sender) ?? $0.sender.value }
+                    ?? participant.name,
                 isCameraEnabled: participant.isCameraEnabled(),
                 isMicrophoneEnabled: participant.isMicrophoneEnabled(),
-                isSpeaking: participant.isSpeaking
+                isSpeaking: participant.isSpeaking,
+                // MSC4143: streams with no matching member may be an
+                // eavesdropper or impersonator; flag them to the user.
+                isUnmapped: member == nil
             )
         }
 
@@ -1179,7 +1066,8 @@ final class CallViewModel: CallViewModelProtocol {
 
         func room(_ room: LiveKit.Room, didUpdateConnectionState connectionState: LiveKit.ConnectionState, from oldValue: LiveKit.ConnectionState) {
             Task { @MainActor [weak viewModel] in
-                guard let viewModel else { return }
+                // Subscription rooms come and go; our publishing room is the call.
+                guard let viewModel, room === viewModel.room else { return }
                 switch connectionState {
                 case .connected:
                     if viewModel.state != .connected {
@@ -1270,9 +1158,6 @@ final class CallViewModel: CallViewModelProtocol {
                     "Remote participant connected identity=\(identityStr, privacy: .private(mask: .hash)) sid=\(sidStr, privacy: .private(mask: .hash)) name=\(displayName, privacy: .private) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                 )
                 viewModel.syncParticipants(trackChanged: true)
-                if viewModel.isE2eeEnabled, let identity = participant.identity?.stringValue {
-                    viewModel.redistributeKey(to: identity)
-                }
             }
         }
 
@@ -1339,6 +1224,8 @@ final class CallViewModel: CallViewModelProtocol {
                 RelayLog.calls.debug(
                     "Published local \(kind, privacy: .public) track trackSid=\(sid, privacy: .private(mask: .hash)) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                 )
+                // New tracks get new sender cryptors, at key index 0.
+                viewModel.applySenderKeyIndex()
                 viewModel.videoTrackRevision += 1
             }
         }
@@ -1439,13 +1326,15 @@ final class CallViewModel: CallViewModelProtocol {
 /// the user via the error reporter or the call sheet need a
 /// `LocalizedError`; internal-only failures can be plain `Swift.Error`.
 enum CallViewModelError: LocalizedError {
-    case missingLocalParticipantIdentity
+    case noPublishingConnection
+    case missingLocalKey
 
     var errorDescription: String? {
         switch self {
-        case .missingLocalParticipantIdentity:
-            return "LiveKit didn't assign an identity to the local participant; "
-                + "the call can't be encrypted. Try reconnecting."
+        case .noPublishingConnection:
+            return "No call server could be reached for your media. Try again."
+        case .missingLocalKey:
+            return "The call's encryption key wasn't ready, so media wasn't sent. Try again."
         }
     }
 }

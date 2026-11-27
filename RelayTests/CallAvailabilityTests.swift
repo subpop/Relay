@@ -16,6 +16,7 @@ import Foundation
 import MatrixKit
 import MatrixKitSwiftData
 import MatrixRTC
+import LiveKit
 import Testing
 
 @testable import Relay
@@ -105,5 +106,17 @@ struct CallButtonStateTests {
         ]
         let help = Set(reasons.map { CallButtonState($0).help })
         #expect(help.count == reasons.count)
+    }
+}
+
+@Suite @MainActor
+struct CallE2EELayoutTests {
+    /// `setSenderKeyIndex` reaches LiveKit's private frame-cryptor state by
+    /// reflection; if a LiveKit update moves it, key rotation silently
+    /// stops applying to our media. This catches that on upgrade.
+    @Test func senderKeyIndexFindsLiveKitCryptorState() {
+        let provider = BaseKeyProvider(options: KeyProviderOptions(sharedKey: false))
+        let manager = E2EEManager(options: EncryptionOptions(keyProvider: provider, encryptionType: .gcm))
+        #expect(CallE2EE.setSenderKeyIndex(3, in: manager, localIdentity: "me"))
     }
 }

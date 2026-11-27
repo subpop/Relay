@@ -146,12 +146,8 @@ struct CallView: View {
     // transaction and eventually the "more Update Constraints in Window
     // passes than there are views" fault.
     let viewModel: any CallViewModelProtocol
-    var isPreparingCredentials: Bool = false
     var onDismiss: () -> Void
 
-    @State private var serverURL: String = ""
-    @State private var accessToken: String = ""
-    @State private var isJoining: Bool = false
     /// Connecting-phase label that has stuck around long enough to be
     /// worth showing the user. Updated from
     /// ``CallViewModelProtocol/connectingPhase`` with a ~300 ms reveal
@@ -172,11 +168,7 @@ struct CallView: View {
 
             switch viewModel.state {
             case .idle:
-                if isPreparingCredentials {
-                    preparingView
-                } else {
-                    joinForm
-                }
+                preparingView
 
             case .connecting:
                 connectingView
@@ -745,67 +737,6 @@ struct CallView: View {
         }
     }
 
-    // MARK: - Join Form (manual entry fallback)
-
-    @ViewBuilder
-    private var joinForm: some View {
-        VStack(spacing: 0) {
-            Spacer()
-
-            VStack(spacing: 20) {
-                Image(systemName: "phone.fill")
-                    .font(.system(size: 44))
-                    .foregroundStyle(.white)
-
-                Text("Join Call")
-                    .font(.title2.bold())
-                    .foregroundStyle(.white)
-
-                Text("Enter the LiveKit server URL and access token.")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .multilineTextAlignment(.center)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Server URL")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.7))
-                    TextField("wss://livekit.example.com", text: $serverURL)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-
-                    Text("Access Token")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.7))
-                        .padding(.top, 4)
-                    TextField("JWT token", text: $accessToken)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                }
-                .frame(maxWidth: 320)
-
-                HStack(spacing: 16) {
-                    Button("Cancel") { onDismiss() }
-                        .buttonStyle(.bordered)
-                        .foregroundStyle(.white)
-
-                    Button("Join") {
-                        guard !serverURL.isEmpty, !accessToken.isEmpty else { return }
-                        Task {
-                            isJoining = true
-                            try? await viewModel.connect(url: serverURL, token: accessToken, sfuServiceURL: "")
-                            isJoining = false
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(serverURL.isEmpty || accessToken.isEmpty || isJoining)
-                }
-            }
-            .padding(40)
-
-            Spacer()
-        }
-    }
 }
 
 // MARK: - Video Renderer
@@ -942,6 +873,13 @@ private struct ParticipantTile: View {
         // Solid dark capsule for guaranteed contrast over any video frame —
         // .ultraThinMaterial blends into bright frames and the name vanishes.
         HStack(spacing: 6) {
+            if participant.isUnmapped {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.yellow)
+                    .help("This participant isn’t a member of the call. They may not be who they appear to be.")
+                    .accessibilityLabel("Unverified participant")
+            }
             Image(systemName: participant.isMicrophoneEnabled ? "mic.fill" : "mic.slash.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(participant.isMicrophoneEnabled ? .white : .red)
@@ -998,7 +936,7 @@ private struct ParticipantTile: View {
 // MARK: - Previews
 
 #Preview("Preparing") {
-    CallView(viewModel: PreviewCallViewModel(), isPreparingCredentials: true, onDismiss: {})
+    CallView(viewModel: PreviewCallViewModel(), onDismiss: {})
         .frame(width: 360, height: 540)
 }
 
@@ -1007,6 +945,6 @@ private struct ParticipantTile: View {
     return CallView(viewModel: vm, onDismiss: {})
         .frame(width: 360, height: 540)
         .task {
-            try? await vm.connect(url: "wss://preview.example.com", token: "preview-token", sfuServiceURL: "")
+            try? await vm.connect()
         }
 }

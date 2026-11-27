@@ -32,3 +32,33 @@ struct RelayRTCSlotStore: RTCSlotStore {
         try await writer.adoptRTCSlot(roomId: roomId, slotId: slotId, content: content)
     }
 }
+
+/// Backs a MatrixRTC call's room reads with the normalized store: slots
+/// through the slot loader, memberships from the sticky-event map, room
+/// membership and encryption from stored state. Unknown memberships are
+/// resolved with a (throttled) members refresh.
+struct RelayRTCSessionSource: RTCSessionSource {
+    let reader: MatrixStoreReader
+    let slots: RTCSlotLoader
+    let refreshMembersAction: @Sendable (RoomId) async -> Void
+
+    func slotContents(roomId: RoomId, slotId: String) async throws -> [String: [String: AnyCodable]] {
+        try await slots.slotContents(roomId: roomId, slotId: slotId)
+    }
+
+    func memberEntries(roomId: RoomId, now: Date) async throws -> [StickyMapEntry] {
+        try reader.stickyMap(roomId: roomId, type: RTCIdentifier.memberEventType, now: now)
+    }
+
+    func membership(of user: UserId, in roomId: RoomId) async -> Membership? {
+        (try? reader.memberContent(roomId: roomId, userId: user))?.membership
+    }
+
+    func isEncrypted(roomId: RoomId) async -> Bool {
+        (try? reader.roomDetail(roomId))?.isEncrypted ?? false
+    }
+
+    func refreshMembers(roomId: RoomId) async {
+        await refreshMembersAction(roomId)
+    }
+}

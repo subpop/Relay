@@ -137,6 +137,38 @@ enum CallE2EE {
         return nil
     }
 
+    /// Points our outgoing frame cryptors at key `index`.
+    ///
+    /// Receivers read each frame's key index from its trailer, but senders
+    /// encrypt with the cryptor's own `keyIndex`, which LiveKit's Swift SDK
+    /// never sets for media (it stays 0). Without this, rotating to key
+    /// n+1 would keep encrypting with whatever sits in slot 0, so members
+    /// who left could still decrypt our media.
+    ///
+    /// LiveKit keeps its cryptors in private state, so they are found by
+    /// reflection and read under LiveKit's own lock. Returns `false` when
+    /// that state is not where this expects it (a LiveKit update changed
+    /// it); `RelayTests` guards that layout.
+    @discardableResult
+    static func setSenderKeyIndex(_ index: Int32, in manager: E2EEManager, localIdentity: String) -> Bool {
+        guard let state = Mirror(reflecting: manager).descendant("_state") as? any LockedStateReading
+        else { return false }
+        var found = false
+        state.readLocked { value in
+            guard let cryptors = Mirror(reflecting: value).descendant("frameCryptors") else { return }
+            found = true
+            for entry in Mirror(reflecting: cryptors).children {
+                // Dictionary children are (key, value) pairs.
+                guard let cryptor = Mirror(reflecting: entry.value).children
+                    .dropFirst().first?.value as? NSObject,
+                    cryptor.value(forKey: "participantId") as? String == localIdentity
+                else { continue }
+                cryptor.setValue(NSNumber(value: index), forKey: "keyIndex")
+            }
+        }
+        return found
+    }
+
     /// Convenience: sets a raw key using base64-encoded key data.
     /// Returns `nil` on success or a short failure reason.
     @discardableResult
@@ -150,5 +182,17 @@ enum CallE2EE {
             return "Invalid base64 key for participant \(participantId)"
         }
         return setRawKey(keyData, on: keyProvider, participantId: participantId, index: index)
+    }
+}
+
+/// Locked read access to LiveKit's private `StateSync` storage, for
+/// ``CallE2EE/setSenderKeyIndex(_:in:localIdentity:)``.
+private protocol LockedStateReading {
+    func readLocked(_ body: (Any) -> Void)
+}
+
+extension StateSync: LockedStateReading {
+    fileprivate func readLocked(_ body: (Any) -> Void) {
+        read { body($0) }
     }
 }

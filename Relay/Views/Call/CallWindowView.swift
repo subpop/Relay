@@ -30,9 +30,9 @@ final class CallManager {
         activeCallViewModel != nil
     }
 
-    /// Publishes call membership and mints SFU credentials via
-    /// ``RelayClient/prepareCall(roomId:)``, then connects the new
-    /// ``CallViewModel``. `openWindow` comes from
+    /// Creates the call via ``RelayClient/prepareCall(roomId:)``, opens the
+    /// call window, then joins and connects through
+    /// ``CallViewModel/connect()``. `openWindow` comes from
     /// `@Environment(\.openWindow)` at the call site.
     func startCall(
         roomId: String,
@@ -48,10 +48,7 @@ final class CallManager {
             activeCallViewModel = viewModel
             isPreparingCredentials = false
             openWindow(id: "call")
-            try await viewModel.connect(
-                url: viewModel.credentials.url.absoluteString,
-                token: viewModel.credentials.token,
-                sfuServiceURL: "")
+            try await viewModel.connect()
         } catch {
             errorReporter.report(.callFailed(error.localizedDescription))
             await endCall()
@@ -98,10 +95,7 @@ struct CallWindowView: View {
     var body: some View {
         Group {
             if let viewModel = callManager.activeCallViewModel {
-                CallView(
-                    viewModel: viewModel,
-                    isPreparingCredentials: callManager.isPreparingCredentials
-                ) {
+                CallView(viewModel: viewModel) {
                     // Only tear down state — the onChange handler below is the
                     // single dismiss path once hasActiveCall becomes false.
                     Task { await callManager.endCall() }
