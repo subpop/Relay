@@ -1598,6 +1598,15 @@ final class RelayClient {
 
     // MARK: - Calls
 
+    /// Enable calls in `roomId` (see `RelayCallService.openCallSlot`).
+    func openCallSlot(roomId: String) async throws {
+        guard let callService else { throw RelayError.notLoggedIn }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        try await callService.openCallSlot(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
     /// Whether a call can be started or joined in `roomId`, and why not
     /// (see `RelayCallService.callAvailability`).
     func callAvailability(roomId: String) async -> RTCCallAvailability {

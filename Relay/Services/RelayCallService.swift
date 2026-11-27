@@ -27,6 +27,8 @@ final class RelayCallService {
     /// Slot lookups: stored slots, fetched once from the server when an
     /// older store never recorded them. Nil until the store opens.
     private var slotLoader: RTCSlotLoader?
+    /// Records slots this client sends ahead of their sync echo.
+    private var writer: MatrixStoreWriter?
     /// The last MatrixRTC server-support verdict and when it was reached.
     /// Rechecked on demand (see `supportIsFresh`), so a homeserver that
     /// gains support while Relay runs is noticed without a relaunch.
@@ -41,6 +43,7 @@ final class RelayCallService {
 
     /// Start reading slots from the session's store.
     func attachStore(reader: MatrixStoreReader, writer: MatrixStoreWriter) {
+        self.writer = writer
         slotLoader = RTCSlotLoader(
             roomState: client.roomState,
             store: RelayRTCSlotStore(reader: reader, writer: writer))
@@ -50,6 +53,7 @@ final class RelayCallService {
     /// server-support verdict.
     func detachStore() {
         slotLoader = nil
+        writer = nil
         stop()
     }
 
@@ -66,6 +70,20 @@ final class RelayCallService {
         let slot = CallApplication.openSlot(encryptedRoom: encrypted)
         return InitialStateEvent(
             type: RTCIdentifier.slotEventType, stateKey: slot.slotId, content: slot.content)
+    }
+
+    /// Enable calls in `roomId` by opening its `m.call#room` slot, with
+    /// per-member encryption exactly when the room is encrypted. Also
+    /// repairs a slot whose encryption no longer matches the room.
+    /// Requires permission to send `m.rtc.slot` state.
+    func openCallSlot(roomId: RoomId, roomIsEncrypted: Bool) async throws {
+        let slot = CallApplication.openSlot(encryptedRoom: roomIsEncrypted)
+        try await client.roomState.sendStateEvent(
+            roomId, type: RTCIdentifier.slotEventType, stateKey: slot.slotId,
+            content: slot.content)
+        // Reads see the open slot before its sync echo arrives.
+        try? await writer?.recordSentRTCSlot(
+            roomId: roomId, slotId: slot.slotId, content: slot.content)
     }
 
     /// How long a MatrixRTC support verdict stands: a minute while the

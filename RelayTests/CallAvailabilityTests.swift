@@ -74,3 +74,36 @@ struct CallAvailabilityTests {
         #expect(stored["m.call#room"] == open)
     }
 }
+
+@Suite @MainActor
+struct CallButtonStateTests {
+    nonisolated static let cases: [(RTCCallAvailability?, CallButtonState.Action)] = [
+        (nil, .unavailable),
+        (.available, .start),
+        (.slotClosed(canOpen: true), .enableThenStart),
+        (.slotClosed(canOpen: false), .unavailable),
+        (.slotMisconfigured(canFix: true), .enableThenStart),
+        (.slotMisconfigured(canFix: false), .unavailable),
+        (.notPermitted, .unavailable),
+        (.serverUnsupported, .unavailable),
+    ]
+
+    @Test(arguments: cases)
+    func availabilityMapsToAction(
+        availability: RTCCallAvailability?, action: CallButtonState.Action
+    ) {
+        let state = CallButtonState(availability)
+        #expect(state.action == action)
+        #expect(state.isEnabled == (action != .unavailable))
+        #expect(!state.help.isEmpty)
+    }
+
+    @Test func unavailableStatesExplainThemselvesDistinctly() {
+        let reasons: [RTCCallAvailability] = [
+            .slotClosed(canOpen: false), .slotMisconfigured(canFix: false),
+            .notPermitted, .serverUnsupported,
+        ]
+        let help = Set(reasons.map { CallButtonState($0).help })
+        #expect(help.count == reasons.count)
+    }
+}

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import MatrixKit
+import MatrixRTC
 import OSLog
 import SwiftUI
 
@@ -36,6 +37,9 @@ struct MainView: View {
     @State private var focusedMessageId: String?
     @State private var joinRoomIdentifier: String?
     @State private var showInspector = false
+    /// Call availability for the selected room; nil while checking.
+    @State private var callAvailability: RTCCallAvailability?
+    @State private var confirmingEnableCalls = false
     @State private var inspectorProfile: UserProfile?
     @State private var inspectorTab: InspectorTab?
     @State private var inspectorSelectedTab: InspectorTab = .general
@@ -132,6 +136,11 @@ struct MainView: View {
                 .navigationSplitViewColumnWidth(min: 440, ideal: 540)
                 .frame(minHeight: 340)
                 .toolbar { windowToolbarContent }
+                .task(id: callAvailabilityKey) {
+                    callAvailability = nil
+                    guard let room = currentRoom, room.membership == .join else { return }
+                    callAvailability = await client.callAvailability(roomId: room.roomId.value)
+                }
         }
         .navigationTitle("")
         .inspector(isPresented: inspectorPresented) {
@@ -626,23 +635,61 @@ struct MainView: View {
             }
             .visibilityPriority(.high)
             ToolbarItem(placement: .primaryAction) {
+                let callButton = CallButtonState(callAvailability)
                 Button("Start Call", systemImage: "phone.fill") {
-                    Task {
-                        await callManager.startCall(
-                            roomId: room.roomId.value,
-                            client: client,
-                            openWindow: openWindow,
-                            errorReporter: errorReporter)
+                    switch callButton.action {
+                    case .start: startCall(in: room)
+                    case .enableThenStart: confirmingEnableCalls = true
+                    case .unavailable: break
                     }
                 }
-                .help("Start a call")
-                .disabled(callManager.hasActiveCall || callManager.isPreparingCredentials)
+                .help(callButton.help)
+                .disabled(!callButton.isEnabled
+                    || callManager.hasActiveCall || callManager.isPreparingCredentials)
+                .confirmationDialog(
+                    "Enable calls in this room?", isPresented: $confirmingEnableCalls
+                ) {
+                    Button("Enable Calls and Start") { enableCallsAndStart(in: room) }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Everyone in this room will be able to start and join calls.")
+                }
             }
         } else if currentRoom != nil {
             ToolbarItem(placement: .principal) {
                 toolbarTitleCapsule
             }
             .visibilityPriority(.high)
+        }
+    }
+
+    /// Re-check availability when the room changes or its state updates
+    /// (a slot opened or closed through sync bumps the revision).
+    private var callAvailabilityKey: String? {
+        guard let id = currentRoom?.roomId.value else { return nil }
+        return "\(id)#\(client.roomRevisions[id] ?? 0)"
+    }
+
+    private func startCall(in room: RelayRoom) {
+        Task {
+            await callManager.startCall(
+                roomId: room.roomId.value,
+                client: client,
+                openWindow: openWindow,
+                errorReporter: errorReporter)
+        }
+    }
+
+    private func enableCallsAndStart(in room: RelayRoom) {
+        Task {
+            do {
+                try await client.openCallSlot(roomId: room.roomId.value)
+                callAvailability = await client.callAvailability(roomId: room.roomId.value)
+            } catch {
+                errorReporter.report(.callFailed(error.localizedDescription))
+                return
+            }
+            startCall(in: room)
         }
     }
 
