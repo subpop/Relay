@@ -1617,13 +1617,24 @@ final class RelayClient {
             roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
     }
 
-    /// A view model for a MatrixRTC call in `roomId`. Joining happens in
-    /// `CallViewModel.connect()`, which subscribes to the coordinator's
-    /// events before joining so no key or snapshot is missed.
-    func prepareCall(roomId: String) async throws -> CallViewModel {
+    /// Who is already in `roomId`'s call, as the Call button's join
+    /// choice (see `RelayCallService.callJoinChoice`).
+    func callJoinChoice(roomId: String) async -> CallJoinChoice {
+        guard let callService else { return CallJoinChoice(memberIntents: []) }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        return await callService.callJoinChoice(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
+    /// A view model for a MatrixRTC call in `roomId`, joining with
+    /// `intent`'s media. Joining happens in `CallViewModel.connect()`,
+    /// which subscribes to the coordinator's events before joining so no
+    /// key or snapshot is missed.
+    func prepareCall(roomId: String, intent: CallApplication.Intent) async throws -> CallViewModel {
         guard let callService, let userId = client?.userId else { throw RelayError.notLoggedIn }
         let matrixRoomId = RoomId(unchecked: roomId)
-        let application = CallViewModel.initialApplication
+        let application = CallViewModel.initialApplication(intent: intent)
         let coordinator = try await callService.makeCoordinator(
             roomId: matrixRoomId, application: application,
             refreshMembers: { [weak self] roomId in

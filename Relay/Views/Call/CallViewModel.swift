@@ -232,17 +232,21 @@ final class CallViewModel: CallViewModelProtocol {
     /// Mirrors the Matrix room's encryption state.
     private let isE2eeEnabled: Bool
 
-    /// The `m.call` settings a call starts with: video intent (the camera
-    /// starts on) and the ability to render both media kinds.
-    static let initialApplication = CallApplication(
-        intent: .video,
-        capabilities: [CallApplication.Capability.renderAudio, CallApplication.Capability.renderVideo])
+    /// The `m.call` settings a call starts with: the chosen intent (the
+    /// camera starts on only for video) and the ability to render both
+    /// media kinds.
+    static func initialApplication(intent: CallApplication.Intent) -> CallApplication {
+        CallApplication(
+            intent: intent,
+            capabilities: [CallApplication.Capability.renderAudio, CallApplication.Capability.renderVideo])
+    }
 
     /// Creates a call view model; ``connect()`` joins the call.
     ///
     /// - Parameters:
     ///   - coordinator: Runs MatrixRTC for the call (not yet joined).
-    ///   - application: The `m.call` settings the coordinator joins with.
+    ///   - application: The `m.call` settings the coordinator joins with;
+    ///     its intent decides whether the camera starts on.
     ///   - roomId: The Matrix room ID string.
     ///   - isRoomEncrypted: Whether the Matrix room is encrypted, which turns
     ///     on LiveKit frame encryption with keys from the coordinator.
@@ -343,12 +347,16 @@ final class CallViewModel: CallViewModelProtocol {
                 selectedAudioInputID = savedAudio
             }
             try await room.localParticipant.setMicrophone(enabled: true)
-            try await room.localParticipant.setCamera(enabled: true, captureOptions: selectedCameraCaptureOptions())
-            // Reflect whichever device actually started so the picker checkmark
-            // is correct even when we defaulted.
-            if selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
+            // The camera starts only when the user chose to join with video.
+            let withVideo = callApplication.intent == .video
+            if withVideo {
+                try await room.localParticipant.setCamera(enabled: true, captureOptions: selectedCameraCaptureOptions())
+                // Reflect whichever device actually started so the picker
+                // checkmark is correct even when we defaulted.
+                if selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
+            }
 
-            isLocalCameraEnabled = true
+            isLocalCameraEnabled = withVideo
             isLocalMicrophoneEnabled = true
             state = .connected
             connectingPhase = nil
@@ -990,7 +998,11 @@ final class CallViewModel: CallViewModelProtocol {
                 isSpeaking: participant.isSpeaking,
                 // MSC4143: streams with no matching member may be an
                 // eavesdropper or impersonator; flag them to the user.
-                isUnmapped: member == nil
+                isUnmapped: member == nil,
+                // Only meaningful when the call is end-to-end encrypted.
+                exposesE2EE: isE2eeEnabled && member?.member.application
+                    .flatMap(CallApplication.init)?
+                    .supports(CallApplication.Capability.exposesE2EE) == true
             )
         }
 

@@ -45,6 +45,10 @@ struct CallParticipant: Identifiable, Sendable, Equatable {
     /// MatrixRTC session cannot account for (MSC4143 asks clients to flag
     /// these, as they may be eavesdroppers or impersonators).
     let isUnmapped: Bool
+    /// Whether the participant's client discloses `m.exposes_e2ee`
+    /// (MSC4196): it bridges decrypted call media elsewhere, such as a
+    /// phone network, so the call is not end-to-end encrypted for them.
+    let exposesE2EE: Bool
 
     init(
         id: String,
@@ -52,7 +56,8 @@ struct CallParticipant: Identifiable, Sendable, Equatable {
         isCameraEnabled: Bool,
         isMicrophoneEnabled: Bool,
         isSpeaking: Bool,
-        isUnmapped: Bool = false
+        isUnmapped: Bool = false,
+        exposesE2EE: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -60,6 +65,7 @@ struct CallParticipant: Identifiable, Sendable, Equatable {
         self.isMicrophoneEnabled = isMicrophoneEnabled
         self.isSpeaking = isSpeaking
         self.isUnmapped = isUnmapped
+        self.exposesE2EE = exposesE2EE
     }
 }
 

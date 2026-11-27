@@ -30,12 +30,13 @@ final class CallManager {
         activeCallViewModel != nil
     }
 
-    /// Creates the call via ``RelayClient/prepareCall(roomId:)``, opens the
-    /// call window, then joins and connects through
+    /// Creates the call via ``RelayClient/prepareCall(roomId:intent:)``,
+    /// opens the call window, then joins with `intent`'s media through
     /// ``CallViewModel/connect()``. `openWindow` comes from
     /// `@Environment(\.openWindow)` at the call site.
     func startCall(
         roomId: String,
+        intent: CallApplication.Intent,
         client: RelayClient,
         openWindow: OpenWindowAction,
         errorReporter: ErrorReporter
@@ -44,7 +45,7 @@ final class CallManager {
         isPreparingCredentials = true
         callRoomId = roomId
         do {
-            let viewModel = try await client.prepareCall(roomId: roomId)
+            let viewModel = try await client.prepareCall(roomId: roomId, intent: intent)
             activeCallViewModel = viewModel
             isPreparingCredentials = false
             openWindow(id: "call")

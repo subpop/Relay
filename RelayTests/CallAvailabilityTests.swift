@@ -107,3 +107,36 @@ struct CallButtonStateTests {
         #expect(help.count == reasons.count)
     }
 }
+
+@Suite @MainActor
+struct CallJoinChoiceTests {
+    /// Member intents, and the media joining defaults to.
+    nonisolated static let defaultCases: [([CallApplication.Intent?], CallApplication.Intent)] = [
+        ([], .video),
+        ([.audio], .audio),
+        ([.audio, .audio], .audio),
+        ([.audio, .video], .video),
+        ([.audio, nil], .video),
+        ([nil], .video),
+    ]
+
+    @Test(arguments: defaultCases)
+    func joinsAudioOnlyWhenEveryMemberIsAudioOnly(
+        intents: [CallApplication.Intent?], expected: CallApplication.Intent
+    ) {
+        let choice = CallJoinChoice(memberIntents: intents)
+        #expect(choice.defaultIntent == expected)
+        #expect(choice.isOngoing == !intents.isEmpty)
+    }
+
+    @Test func labelsDistinguishVideoAndJoiningFromStarting() {
+        let ongoing = CallJoinChoice(memberIntents: [.video])
+        let new = CallJoinChoice(memberIntents: [])
+        let titles = [
+            ongoing.title(for: .video), ongoing.title(for: .audio),
+            new.title(for: .video), new.title(for: .audio),
+        ]
+        #expect(Set(titles).count == titles.count)
+        #expect(ongoing.title(for: .video) == "Join with Video")
+    }
+}

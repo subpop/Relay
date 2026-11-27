@@ -60,6 +60,14 @@ final class PreviewCallViewModel: CallViewModelProtocol {
                 isCameraEnabled: false,
                 isMicrophoneEnabled: true,
                 isSpeaking: false
+            ),
+            CallParticipant(
+                id: "@sip:matrix.org",
+                displayName: "Phone Bridge",
+                isCameraEnabled: false,
+                isMicrophoneEnabled: true,
+                isSpeaking: false,
+                exposesE2EE: true
             )
         ]
         state = .connected

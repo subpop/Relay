@@ -105,6 +105,24 @@ final class RelayCallService {
         return coordinator
     }
 
+    /// Who is already in `roomId`'s call, from stored state and the
+    /// `m.rtc.member` sticky map. Members with unknown room membership
+    /// are left out.
+    func callJoinChoice(roomId: RoomId, roomIsEncrypted: Bool) async -> CallJoinChoice {
+        guard let reader, let slotLoader,
+              let slots = try? await slotLoader.slotContents(roomId: roomId, slotId: CallApplication.slotId),
+              let entries = try? reader.stickyMap(
+                  roomId: roomId, type: RTCIdentifier.memberEventType, now: .now)
+        else { return CallJoinChoice(memberIntents: []) }
+        let session = RTCSessionResolver.resolve(
+            slotId: CallApplication.slotId, slotContents: slots, memberEntries: entries,
+            membership: { (try? reader.memberContent(roomId: roomId, userId: $0))?.membership },
+            roomIsEncrypted: roomIsEncrypted, now: .now)
+        return CallJoinChoice(memberIntents: session.members.map {
+            $0.member.application.flatMap(CallApplication.init)?.intent
+        })
+    }
+
     /// Forget the active call in `roomId` once it ends.
     func endCall(roomId: RoomId) {
         if activeCall?.roomId == roomId { activeCall = nil }

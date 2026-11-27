@@ -880,6 +880,13 @@ private struct ParticipantTile: View {
                     .help("This participant isn’t a member of the call. They may not be who they appear to be.")
                     .accessibilityLabel("Unverified participant")
             }
+            if participant.exposesE2EE {
+                Image(systemName: "lock.open.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .help("This participant’s app shares call audio and video outside end-to-end encryption, for example with a phone network.")
+                    .accessibilityLabel("Not end-to-end encrypted")
+            }
             Image(systemName: participant.isMicrophoneEnabled ? "mic.fill" : "mic.slash.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(participant.isMicrophoneEnabled ? .white : .red)
