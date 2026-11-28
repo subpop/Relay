@@ -25,6 +25,7 @@ struct InspectorSecurityTab: View {
     let viewModel: TimelineInspectorViewModel
 
     @State private var isSaving = false
+    @State private var isConfirmingCallsOff = false
 
     /// Directory visibility is a server-side setting that requires admin privileges.
     private var canEditVisibility: Bool { viewModel.isCurrentUserAdmin }
@@ -41,6 +42,9 @@ struct InspectorSecurityTab: View {
                     joinRuleSection(details)
                     historySection(details)
                     guestAccessSection(details)
+                    if let callSetting = viewModel.callSetting {
+                        callsSection(callSetting)
+                    }
                 } else if viewModel.isLoading {
                     ProgressView()
                         .frame(maxWidth: .infinity)
@@ -60,6 +64,60 @@ struct InspectorSecurityTab: View {
             }
             .padding(.vertical)
             .disabled(isSaving)
+        }
+    }
+
+    // MARK: - Calls
+
+    private func callsSection(_ setting: CallSetting) -> some View {
+        GroupBox {
+            if setting.canChange {
+                Toggle(isOn: Binding(
+                    get: { setting.isEnabled },
+                    set: { enabled in
+                        if enabled {
+                            performUpdate { try await viewModel.setCallsEnabled(true) }
+                        } else {
+                            // Turning calls off ends any call in progress.
+                            isConfirmingCallsOff = true
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Allow Calls")
+                            .font(.callout)
+                        Text(setting.isEnabled
+                             ? "Members can start and join calls in this room."
+                             : "Calls are turned off in this room.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 2)
+            } else {
+                SecurityStatusRow(
+                    icon: setting.isEnabled ? "phone.fill" : "phone.down",
+                    color: setting.isEnabled ? .green : .secondary,
+                    title: setting.isEnabled ? "Calls Allowed" : "Calls Off",
+                    detail: setting.isEnabled
+                        ? "Members can start and join calls in this room."
+                        : "Calls are turned off in this room. A room admin can turn them on."
+                )
+                .padding(.vertical, 2)
+            }
+        } label: {
+            Label("Calls", systemImage: "phone")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal)
+        .confirmationDialog("Turn Off Calls?", isPresented: $isConfirmingCallsOff) {
+            Button("Turn Off Calls", role: .destructive) {
+                performUpdate { try await viewModel.setCallsEnabled(false) }
+            }
+        } message: {
+            Text("Calls in progress in this room will end.")
         }
     }
 

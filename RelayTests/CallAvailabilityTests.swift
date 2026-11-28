@@ -38,6 +38,11 @@ struct CallAvailabilityTests {
         #expect(await client.callAvailability(roomId: "!room:x") == .serverUnsupported)
     }
 
+    @Test func signedOutClientHasNoCallSetting() async {
+        let client = RelayClient()
+        #expect(await client.callSetting(roomId: "!room:x") == nil)
+    }
+
     /// Seconds since the check, whether it found support, and whether the
     /// verdict is still usable.
     nonisolated static let freshnessCases: [(TimeInterval, Bool, Bool)] = [

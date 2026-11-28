@@ -1607,6 +1607,22 @@ final class RelayClient {
             roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
     }
 
+    /// Turn calls off in `roomId` (see `RelayCallService.closeCallSlot`).
+    func closeCallSlot(roomId: String) async throws {
+        guard let callService else { throw RelayError.notLoggedIn }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        try await callService.closeCallSlot(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
+    /// Whether calls are on in `roomId` and whether the local user may
+    /// turn them on or off; nil when the homeserver lacks stable
+    /// MatrixRTC support (see `RelayCallService.callSetting`).
+    func callSetting(roomId: String) async -> CallSetting? {
+        await callService?.callSetting(roomId: RoomId(unchecked: roomId), reader: storeReader)
+    }
+
     /// Whether a call can be started or joined in `roomId`, and why not
     /// (see `RelayCallService.callAvailability`).
     func callAvailability(roomId: String) async -> RTCCallAvailability {

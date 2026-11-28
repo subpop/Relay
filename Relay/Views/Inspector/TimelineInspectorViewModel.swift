@@ -40,6 +40,12 @@ final class TimelineInspectorViewModel {
     var isNotificationDefault: Bool { roomNotificationMode == nil }
     var isLoadingNotifications = true
 
+    // MARK: - Calls
+
+    /// Whether calls are on and who may change that; nil for spaces and
+    /// when the homeserver lacks stable MatrixRTC support.
+    var callSetting: CallSetting?
+
     // MARK: - Context
 
     /// The inspector context (room or space).
@@ -74,6 +80,9 @@ final class TimelineInspectorViewModel {
             loadError = "Couldn't load room details."
         }
         isLoading = false
+        if context == .room {
+            callSetting = await client.callSetting(roomId: roomId)
+        }
     }
 
     /// Retry loading after a failure (used by the inspector's error UI).
@@ -202,6 +211,17 @@ final class TimelineInspectorViewModel {
         guard let client else { return }
         try await client.updateRoomVisibility(roomId: roomId, isPublic: isPublic)
         await reload()
+    }
+
+    /// Turn calls on (open the room's `m.call` slot) or off (close it).
+    func setCallsEnabled(_ enabled: Bool) async throws {
+        guard let client else { return }
+        if enabled {
+            try await client.openCallSlot(roomId: roomId)
+        } else {
+            try await client.closeCallSlot(roomId: roomId)
+        }
+        callSetting = await client.callSetting(roomId: roomId)
     }
 
     // MARK: - Space Settings Actions
@@ -411,6 +431,9 @@ final class TimelineInspectorViewModel {
         )
         vm.details = details
         vm.allMembers = details.members
+        if context == .room {
+            vm.callSetting = CallSetting(isEnabled: true, canChange: asAdmin)
+        }
         vm.isLoading = false
         vm.isLoadingNotifications = false
         return vm

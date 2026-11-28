@@ -148,6 +148,23 @@ final class RelayCallService {
             roomId: roomId, slotId: slot.slotId, content: slot.content)
     }
 
+    /// Turn calls off in `roomId` by closing its `m.call#room` slot.
+    /// The application stays in the content, which MSC4143 allows to
+    /// simplify reopening. Clients must then treat the slot's members as
+    /// not joined, and each member's client should send an `m.rtc.member`
+    /// leave (MatrixKit does, with `slot_closed`). Requires permission to
+    /// send `m.rtc.slot` state.
+    func closeCallSlot(roomId: RoomId, roomIsEncrypted: Bool) async throws {
+        var slot = CallApplication.openSlot(encryptedRoom: roomIsEncrypted)
+        slot.status = .closed
+        try await client.roomState.sendStateEvent(
+            roomId, type: RTCIdentifier.slotEventType, stateKey: slot.slotId,
+            content: slot.content)
+        // Reads see the closed slot before its sync echo arrives.
+        try? await writer?.recordSentRTCSlot(
+            roomId: roomId, slotId: slot.slotId, content: slot.content)
+    }
+
     /// How long a MatrixRTC support verdict stands: a minute while the
     /// server lacks support (or the check failed), so an upgrade or a
     /// recovered network is picked up quickly; an hour once supported.
@@ -200,7 +217,35 @@ final class RelayCallService {
     func callAvailability(
         roomId: RoomId, reader: MatrixStoreReader?, roomIsEncrypted: Bool
     ) async -> RTCCallAvailability {
-        guard let userId = client.userId, let slotLoader else { return .serverUnsupported }
+        guard let context = await callSlotContext(roomId: roomId, reader: reader) else {
+            return .serverUnsupported
+        }
+        return RTCCallAvailability.evaluate(
+            serverSupported: context.serverSupported,
+            slot: context.slot,
+            roomIsEncrypted: roomIsEncrypted,
+            canOpenSlot: context.canOpenSlot,
+            canJoin: context.canJoin)
+    }
+
+    /// Whether calls are on in `roomId` and whether the local user may
+    /// turn them on or off; nil when the homeserver lacks stable
+    /// MatrixRTC support, since the setting would have no effect.
+    func callSetting(roomId: RoomId, reader: MatrixStoreReader?) async -> CallSetting? {
+        guard let context = await callSlotContext(roomId: roomId, reader: reader),
+              context.serverSupported
+        else { return nil }
+        return CallSetting(
+            isEnabled: context.slot?.status == .open, canChange: context.canOpenSlot)
+    }
+
+    /// The inputs to a room's call availability: server support, the
+    /// `m.call` slot, and the local user's permissions. Nil when signed
+    /// out.
+    private func callSlotContext(roomId: RoomId, reader: MatrixStoreReader?) async -> (
+        serverSupported: Bool, slot: RTCSlot?, canOpenSlot: Bool, canJoin: Bool
+    )? {
+        guard let userId = client.userId, let slotLoader else { return nil }
         let serverSupported = await serverSupported()
         let slotId = CallApplication.slotId
         let contents: [String: [String: AnyCodable]]
@@ -215,10 +260,9 @@ final class RelayCallService {
         func check(_ rule: (UserId, [String: AnyCodable]?, UserId?, [String: AnyCodable]?) -> Bool) -> Bool {
             rule(userId, state?.powerLevels, state?.createEventSender, state?.createEventContent)
         }
-        return RTCCallAvailability.evaluate(
+        return (
             serverSupported: serverSupported,
             slot: contents[slotId].flatMap { RTCSlot(stateKey: slotId, content: $0) },
-            roomIsEncrypted: roomIsEncrypted,
             canOpenSlot: check(RTCPermissions.canOpenSlot),
             canJoin: check(RTCPermissions.canJoin))
     }
