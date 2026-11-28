@@ -80,9 +80,14 @@ final class TimelineInspectorViewModel {
             loadError = "Couldn't load room details."
         }
         isLoading = false
-        if context == .room {
-            callSetting = await client.callSetting(roomId: roomId)
-        }
+        await refreshCallSetting()
+    }
+
+    /// Re-read whether calls are on, e.g. after the Call button or
+    /// another client opened or closed the slot.
+    func refreshCallSetting() async {
+        guard let client, context == .room else { return }
+        callSetting = await client.callSetting(roomId: roomId)
     }
 
     /// Retry loading after a failure (used by the inspector's error UI).
@@ -221,7 +226,7 @@ final class TimelineInspectorViewModel {
         } else {
             try await client.closeCallSlot(roomId: roomId)
         }
-        callSetting = await client.callSetting(roomId: roomId)
+        await refreshCallSetting()
     }
 
     // MARK: - Space Settings Actions

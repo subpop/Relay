@@ -1605,6 +1605,8 @@ final class RelayClient {
         try await callService.openCallSlot(
             roomId: matrixRoomId,
             roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+        // Wake views that read the slot (Call button, inspector) now.
+        bumpRevision(matrixRoomId)
     }
 
     /// Turn calls off in `roomId` (see `RelayCallService.closeCallSlot`).
@@ -1614,6 +1616,8 @@ final class RelayClient {
         try await callService.closeCallSlot(
             roomId: matrixRoomId,
             roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+        // Wake views that read the slot (Call button, inspector) now.
+        bumpRevision(matrixRoomId)
     }
 
     /// Whether calls are on in `roomId` and whether the local user may

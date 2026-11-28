@@ -166,6 +166,8 @@ struct TimelineInspectorView: View {
         }
         .onChange(of: client.roomRevisions[roomId]) { _, _ in
             scheduleMemberRefresh()
+            // Slot changes arrive through sync, from any client.
+            Task { await viewModel.refreshCallSetting() }
         }
         .onAppear {
             if let tab = initialTab {
