@@ -154,7 +154,13 @@ final class CallViewModel: CallViewModelProtocol {
     // MARK: - Connection Health
 
     /// LiveKit is re-establishing the publishing room's connection.
+    @ObservationIgnored
     private(set) var isReconnecting = false
+    /// A reconnect has lasted long enough to show. Most quick reconnects
+    /// finish in well under a second; flashing a banner for those is noise.
+    private(set) var isReconnectingVisible = false
+    @ObservationIgnored
+    private var reconnectRevealTask: Task<Void, Never>?
     /// Recovery from a reconnect happened moments ago.
     private(set) var recentlyReconnected = false
     /// Joining again with a fresh membership after losing ours, or after
@@ -179,7 +185,7 @@ final class CallViewModel: CallViewModelProtocol {
         guard state == .connecting || state == .connected else { return nil }
         return .current(
             isNetworkConnected: isNetworkConnected(), isRejoining: isRejoining,
-            isReconnecting: isReconnecting, recentlyReconnected: recentlyReconnected)
+            isReconnecting: isReconnectingVisible, recentlyReconnected: recentlyReconnected)
     }
 
     // MARK: - Live Captions
@@ -470,6 +476,16 @@ final class CallViewModel: CallViewModelProtocol {
             reconnectingSince = .now
             reconnectingSinceDate = Date()
         }
+        if reconnectRevealTask == nil, !isReconnectingVisible {
+            reconnectRevealTask = Task { [weak self] in
+                try? await Task.sleep(for: CallConnectionNotice.reconnectingRevealDelay)
+                // A cancelled reveal was already cleared by whoever ended it.
+                guard !Task.isCancelled, let self else { return }
+                self.reconnectRevealTask = nil
+                guard self.isReconnecting else { return }
+                self.isReconnectingVisible = true
+            }
+        }
         watchReconnect()
     }
 
@@ -515,7 +531,13 @@ final class CallViewModel: CallViewModelProtocol {
         }
         reconnectingSince = nil
         reconnectingSinceDate = nil
-        showReconnected()
+        reconnectRevealTask?.cancel()
+        reconnectRevealTask = nil
+        // Confirm recovery only if the problem was on screen.
+        if isReconnectingVisible {
+            isReconnectingVisible = false
+            showReconnected()
+        }
     }
 
     /// Confirm recovery for a few seconds.
@@ -562,6 +584,9 @@ final class CallViewModel: CallViewModelProtocol {
                     "Call rejoined after \(seconds, format: .fixed(precision: 1), privacy: .public)s attempts=\(attempt + 1, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
                 isRejoining = false
                 isReconnecting = false
+                isReconnectingVisible = false
+                reconnectRevealTask?.cancel()
+                reconnectRevealTask = nil
                 reconnectingSince = nil
                 reconnectingSinceDate = nil
                 rejoinTask = nil
@@ -1299,6 +1324,25 @@ final class CallViewModel: CallViewModelProtocol {
             videoTrack.add(delegate: self)
         }
 
+        /// Quick reconnects (ICE restarts, e.g. after a network switch)
+        /// leave `connectionState` alone and are only reported here.
+        func room(_ room: LiveKit.Room, didStartReconnectWithMode reconnectMode: ReconnectMode) {
+            Task { @MainActor [weak viewModel] in
+                guard let viewModel, room === viewModel.room, viewModel.state == .connected else { return }
+                viewModel.mediaConnectionLost()
+                RelayLog.calls.warning(
+                    "Call reconnecting mode=\(String(describing: reconnectMode), privacy: .public) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
+                )
+            }
+        }
+
+        func room(_ room: LiveKit.Room, didCompleteReconnectWithMode reconnectMode: ReconnectMode) {
+            Task { @MainActor [weak viewModel] in
+                guard let viewModel, room === viewModel.room else { return }
+                viewModel.mediaConnectionRestored()
+            }
+        }
+
         func room(_ room: LiveKit.Room, didUpdateConnectionState connectionState: LiveKit.ConnectionState, from oldValue: LiveKit.ConnectionState) {
             Task { @MainActor [weak viewModel] in
                 // Subscription rooms come and go; our publishing room is the call.
@@ -1318,6 +1362,7 @@ final class CallViewModel: CallViewModelProtocol {
                         viewModel.requestRejoin(reason: "LiveKit disconnected")
                     }
                     viewModel.isReconnecting = false
+                    viewModel.isReconnectingVisible = false
                     RelayLog.calls.warning(
                         "LiveKit connection disconnected previous=\(Self.describe(oldValue), privacy: .public) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                     )

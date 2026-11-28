@@ -30,6 +30,10 @@ enum CallConnectionNotice: Equatable {
     /// Briefly confirms recovery after reconnecting.
     case reconnected
 
+    /// How long a reconnect must last before "Reconnecting…" shows; quick
+    /// reconnects after a network change usually finish well within it.
+    static let reconnectingRevealDelay: Duration = .seconds(1)
+
     /// The notice for the current conditions, most serious first, or nil
     /// when the call is healthy.
     static func current(
