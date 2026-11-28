@@ -170,7 +170,53 @@ struct CallConnectionNoticeTests {
 
     @Test func onlyRecoveryIsNotAWarning() {
         #expect(CallConnectionNotice.offline.isWarning)
+        #expect(CallConnectionNotice.rejoining.isWarning)
         #expect(CallConnectionNotice.reconnecting.isWarning)
         #expect(!CallConnectionNotice.reconnected.isWarning)
+    }
+
+    @Test func rejoiningOutranksReconnectingButNotOffline() {
+        #expect(CallConnectionNotice.current(
+            isNetworkConnected: true, isRejoining: true, isReconnecting: true,
+            recentlyReconnected: false) == .rejoining)
+        #expect(CallConnectionNotice.current(
+            isNetworkConnected: false, isRejoining: true, isReconnecting: false,
+            recentlyReconnected: false) == .offline)
+    }
+}
+
+@Suite
+struct CallReconnectPolicyTests {
+    @Test func patienceScalesWithLatencyAboveAFloor() {
+        // A fast network keeps the floor; a slow one waits 12 round trips.
+        #expect(CallReconnectPolicy.reconnectPatience(requestTimeout: .seconds(1)) == .seconds(15))
+        #expect(CallReconnectPolicy.reconnectPatience(requestTimeout: .seconds(4)) == .seconds(48))
+    }
+
+    /// Reconnecting for, request timeout, online, homeserver answered → stuck.
+    nonisolated static let stuckCases: [(Duration, Duration, Bool, Bool, Bool)] = [
+        (.seconds(10), .seconds(1), true, true, false),
+        (.seconds(20), .seconds(1), true, true, true),
+        // A slow link earns more patience.
+        (.seconds(20), .seconds(4), true, true, false),
+        (.seconds(50), .seconds(4), true, true, true),
+        // The network has to be demonstrably back.
+        (.seconds(60), .seconds(1), false, true, false),
+        (.seconds(60), .seconds(1), true, false, false),
+    ]
+
+    @Test(arguments: stuckCases)
+    func stuckOnlyOncePastPatienceWithTheNetworkBack(
+        reconnectingFor: Duration, timeout: Duration, online: Bool, answered: Bool, expected: Bool
+    ) {
+        #expect(CallReconnectPolicy.isReconnectStuck(
+            reconnectingFor: reconnectingFor, requestTimeout: timeout,
+            isNetworkConnected: online, homeserverAnsweredSinceReconnecting: answered) == expected)
+    }
+
+    @Test func backoffDoublesFromTheTimeoutUpToACap() {
+        #expect(CallReconnectPolicy.backoff(afterAttempt: 0, requestTimeout: .seconds(1)) == .seconds(1))
+        #expect(CallReconnectPolicy.backoff(afterAttempt: 2, requestTimeout: .seconds(1)) == .seconds(4))
+        #expect(CallReconnectPolicy.backoff(afterAttempt: 4, requestTimeout: .seconds(3)) == .seconds(30))
     }
 }

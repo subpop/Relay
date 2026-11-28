@@ -44,6 +44,12 @@ struct CallConnectionBanner: View {
         .background(.black)
 }
 
+#Preview("Rejoining") {
+    CallConnectionBanner(notice: .rejoining)
+        .padding()
+        .background(.black)
+}
+
 #Preview("Reconnecting") {
     CallConnectionBanner(notice: .reconnecting)
         .padding()

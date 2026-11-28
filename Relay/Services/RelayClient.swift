@@ -1652,7 +1652,9 @@ final class RelayClient {
     /// which subscribes to the coordinator's events before joining so no
     /// key or snapshot is missed.
     func prepareCall(roomId: String, intent: CallApplication.Intent) async throws -> CallViewModel {
-        guard let callService, let userId = client?.userId else { throw RelayError.notLoggedIn }
+        guard let callService, let client, let userId = client.userId else {
+            throw RelayError.notLoggedIn
+        }
         let matrixRoomId = RoomId(unchecked: roomId)
         let application = CallViewModel.initialApplication(intent: intent)
         let coordinator = try await callService.makeCoordinator(
@@ -1672,7 +1674,8 @@ final class RelayClient {
             onEnd: { [weak self] in
                 self?.callService?.endCall(roomId: matrixRoomId)
             },
-            isNetworkConnected: { [weak self] in self?.isNetworkConnected ?? true })
+            isNetworkConnected: { [weak self] in self?.isNetworkConnected ?? true },
+            networkHealth: { [transport = client.transport] in await transport.networkHealth })
     }
 
     // MARK: - Room Administration

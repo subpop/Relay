@@ -146,6 +146,10 @@ final class CallViewModel: CallViewModelProtocol {
     /// so views showing ``connectionNotice`` update when it changes.
     @ObservationIgnored
     private let isNetworkConnected: @MainActor () -> Bool
+    /// The homeserver connection's latency and last response, for
+    /// deadlines scaled to the network.
+    @ObservationIgnored
+    private let networkHealth: @Sendable () async -> NetworkHealth
 
     // MARK: - Connection Health
 
@@ -153,6 +157,18 @@ final class CallViewModel: CallViewModelProtocol {
     private(set) var isReconnecting = false
     /// Recovery from a reconnect happened moments ago.
     private(set) var recentlyReconnected = false
+    /// Joining again with a fresh membership after losing ours, or after
+    /// LiveKit's own reconnect stalled.
+    private(set) var isRejoining = false
+    @ObservationIgnored
+    private var rejoinTask: Task<Void, Never>?
+    /// Watches a LiveKit reconnect and rejoins if it stalls.
+    @ObservationIgnored
+    private var reconnectWatchTask: Task<Void, Never>?
+    /// When the current reconnect began, to tell whether the homeserver
+    /// has answered since.
+    @ObservationIgnored
+    private var reconnectingSinceDate: Date?
     @ObservationIgnored
     private var reconnectingSince: ContinuousClock.Instant?
     @ObservationIgnored
@@ -162,8 +178,8 @@ final class CallViewModel: CallViewModelProtocol {
     var connectionNotice: CallConnectionNotice? {
         guard state == .connecting || state == .connected else { return nil }
         return .current(
-            isNetworkConnected: isNetworkConnected(), isReconnecting: isReconnecting,
-            recentlyReconnected: recentlyReconnected)
+            isNetworkConnected: isNetworkConnected(), isRejoining: isRejoining,
+            isReconnecting: isReconnecting, recentlyReconnected: recentlyReconnected)
     }
 
     // MARK: - Live Captions
@@ -282,6 +298,7 @@ final class CallViewModel: CallViewModelProtocol {
     ///   - displayName: Matrix display name lookup for call members.
     ///   - onEnd: Called once the call ends.
     ///   - isNetworkConnected: Whether the Mac has a network path.
+    ///   - networkHealth: The homeserver connection's latency estimate.
     init(
         coordinator: RTCCallCoordinator,
         application: CallApplication,
@@ -290,7 +307,10 @@ final class CallViewModel: CallViewModelProtocol {
         localUserId: String,
         displayName: @escaping @MainActor (UserId) -> String?,
         onEnd: @escaping @MainActor () -> Void,
-        isNetworkConnected: @escaping @MainActor () -> Bool = { true }
+        isNetworkConnected: @escaping @MainActor () -> Bool = { true },
+        networkHealth: @escaping @Sendable () async -> NetworkHealth = {
+            NetworkHealth(requestTimeout: LatencyEstimator.initialTimeout, lastResponseAt: Date())
+        }
     ) {
         LiveKitLogBridgeInstaller.install()
         self.coordinator = coordinator
@@ -301,6 +321,7 @@ final class CallViewModel: CallViewModelProtocol {
         self.displayName = displayName
         self.onEnd = onEnd
         self.isNetworkConnected = isNetworkConnected
+        self.networkHealth = networkHealth
 
         let delegate = Delegate(viewModel: self)
         self.delegate = delegate
@@ -445,7 +466,39 @@ final class CallViewModel: CallViewModelProtocol {
         reconnectedNoticeTask?.cancel()
         recentlyReconnected = false
         isReconnecting = true
-        if reconnectingSince == nil { reconnectingSince = .now }
+        if reconnectingSince == nil {
+            reconnectingSince = .now
+            reconnectingSinceDate = Date()
+        }
+        watchReconnect()
+    }
+
+    /// While LiveKit reconnects, check once a second whether it has
+    /// stalled (see `CallReconnectPolicy`) and rejoin if so. LiveKit can
+    /// stay "reconnecting" indefinitely after its server dropped the
+    /// session.
+    private func watchReconnect() {
+        guard reconnectWatchTask == nil else { return }
+        reconnectWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.isReconnecting, !self.isRejoining,
+                    let since = self.reconnectingSince
+                else { break }
+                let health = await self.networkHealth()
+                let answered = (health.lastResponseAt ?? .distantPast) > (self.reconnectingSinceDate ?? .distantFuture)
+                if CallReconnectPolicy.isReconnectStuck(
+                    reconnectingFor: ContinuousClock.now - since,
+                    requestTimeout: health.requestTimeout,
+                    isNetworkConnected: self.isNetworkConnected(),
+                    homeserverAnsweredSinceReconnecting: answered)
+                {
+                    self.requestRejoin(reason: "LiveKit reconnect stalled")
+                    break
+                }
+            }
+            self?.reconnectWatchTask = nil
+        }
     }
 
     /// The publishing room is connected. After a reconnect, log how long
@@ -453,12 +506,20 @@ final class CallViewModel: CallViewModelProtocol {
     fileprivate func mediaConnectionRestored() {
         guard isReconnecting else { return }
         isReconnecting = false
+        reconnectWatchTask?.cancel()
+        reconnectWatchTask = nil
         if let reconnectingSince {
             let seconds = (ContinuousClock.now - reconnectingSince) / .seconds(1)
             RelayLog.calls.info(
                 "Call reconnected after \(seconds, format: .fixed(precision: 1), privacy: .public)s room=\(self.roomID, privacy: .private(mask: .hash))")
         }
         reconnectingSince = nil
+        reconnectingSinceDate = nil
+        showReconnected()
+    }
+
+    /// Confirm recovery for a few seconds.
+    private func showReconnected() {
         recentlyReconnected = true
         reconnectedNoticeTask?.cancel()
         reconnectedNoticeTask = Task { [weak self] in
@@ -466,6 +527,99 @@ final class CallViewModel: CallViewModelProtocol {
             guard !Task.isCancelled else { return }
             self?.recentlyReconnected = false
         }
+    }
+
+    // MARK: - Rejoin
+
+    /// Rejoin the call in place: same window, fresh membership and media
+    /// session. Ignored while hanging up or already rejoining.
+    fileprivate func requestRejoin(reason: String) {
+        guard rejoinTask == nil, disconnectTask == nil, state == .connected else { return }
+        RelayLog.calls.warning(
+            "Rejoining call: \(reason, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
+        isRejoining = true
+        reconnectWatchTask?.cancel()
+        reconnectWatchTask = nil
+        rejoinTask = Task { [weak self] in
+            await self?.rejoinWithBackoff()
+        }
+    }
+
+    /// Try to rejoin, waiting for a network path before each attempt and
+    /// backing off between failures. After `maxRejoinAttempts` the call
+    /// is reported as disconnected.
+    private func rejoinWithBackoff() async {
+        let started = ContinuousClock.now
+        for attempt in 0..<CallReconnectPolicy.maxRejoinAttempts {
+            while !isNetworkConnected() {
+                guard (try? await Task.sleep(for: .seconds(1))) != nil else { return }
+            }
+            guard !Task.isCancelled, disconnectTask == nil else { return }
+            do {
+                try await rejoinOnce()
+                let seconds = (ContinuousClock.now - started) / .seconds(1)
+                RelayLog.calls.info(
+                    "Call rejoined after \(seconds, format: .fixed(precision: 1), privacy: .public)s attempts=\(attempt + 1, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
+                isRejoining = false
+                isReconnecting = false
+                reconnectingSince = nil
+                reconnectingSinceDate = nil
+                rejoinTask = nil
+                showReconnected()
+                return
+            } catch {
+                guard !Task.isCancelled, disconnectTask == nil else { return }
+                RelayLog.calls.error(
+                    "Rejoin attempt \(attempt + 1, privacy: .public) failed: \(error.localizedDescription, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
+                let timeout = await networkHealth().requestTimeout
+                let delay = CallReconnectPolicy.backoff(afterAttempt: attempt, requestTimeout: timeout)
+                guard (try? await Task.sleep(for: delay)) != nil else { return }
+            }
+        }
+        guard disconnectTask == nil else { return }
+        isRejoining = false
+        rejoinTask = nil
+        state = .failed("You were disconnected from the call.")
+        await coordinator.leave(reason: RTCLeaveReason(code: CallApplication.LeaveCode.transportError))
+        await tearDown()
+    }
+
+    /// One rejoin: drop the media session tied to the old member ID, join
+    /// again through the coordinator, reconnect LiveKit with the new
+    /// token, and restore the user's microphone and camera.
+    private func rejoinOnce() async throws {
+        let subscriptions = Array(subscriptionRooms.values)
+        subscriptionRooms.removeAll()
+        subscriptionKeyProviders.removeAll()
+        for subscription in subscriptions { await subscription.disconnect() }
+        await room.disconnect()
+        ownKey = nil
+
+        let snapshot = try await coordinator.rejoin()
+        self.snapshot = snapshot
+        guard let publishing = snapshot.connections.first(where: \.isPublishing) else {
+            throw CallViewModelError.noPublishingConnection
+        }
+        try await room.connect(
+            url: publishing.sfu.url.absoluteString,
+            token: publishing.token,
+            connectOptions: ConnectOptions(autoSubscribe: true, enableMicrophone: false),
+            roomOptions: Self.roomOptions(keyProvider: keyProvider))
+        localParticipantID = room.localParticipant.identity?.stringValue
+        if isE2eeEnabled {
+            try await waitForOwnKey()
+            applySenderKeyIndex()
+        }
+        await reconcileSubscriptions()
+        if isLocalMicrophoneEnabled {
+            try await room.localParticipant.setMicrophone(enabled: true)
+        }
+        if isLocalCameraEnabled {
+            try await room.localParticipant.setCamera(
+                enabled: true, captureOptions: selectedCameraCaptureOptions())
+        }
+        syncParticipants(trackChanged: true)
+        videoTrackRevision += 1
     }
 
     // MARK: - Coordinator events
@@ -484,6 +638,8 @@ final class CallViewModel: CallViewModelProtocol {
             remoteKeys["\(key.identity)|\(key.index)"] = key
             install(key, on: keyProvider)
             for provider in subscriptionKeyProviders.values { install(key, on: provider) }
+        case .membershipLost(let reason):
+            requestRejoin(reason: "Membership lost: \(reason)")
         case .ended(let end):
             // Only a live call is ended from here: our own hang-up already
             // moved to `.disconnected`, and a failed connect to `.failed`.
@@ -491,8 +647,6 @@ final class CallViewModel: CallViewModelProtocol {
             switch end {
             case .left(_, let code) where code == RTCLeaveReason.Code.slotClosed:
                 state = .failed("Calls were turned off in this room.")
-            case .lost:
-                state = .failed("You were disconnected from the call.")
             default:
                 state = .disconnected
             }
@@ -591,6 +745,11 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     private func performDisconnect() async {
+        rejoinTask?.cancel()
+        rejoinTask = nil
+        reconnectWatchTask?.cancel()
+        reconnectWatchTask = nil
+        isRejoining = false
         RelayLog.calls.info(
             "Disconnected from call room=\(self.roomID, privacy: .private(mask: .hash))"
         )
@@ -1151,8 +1310,12 @@ final class CallViewModel: CallViewModelProtocol {
                     }
                     viewModel.mediaConnectionRestored()
                 case .disconnected:
-                    if viewModel.state == .connected {
-                        viewModel.state = .disconnected
+                    // LiveKit dropping a live call on its own is a failure
+                    // to recover from, not a hang-up; our own hang-up and
+                    // rejoin disconnect deliberately.
+                    if viewModel.state == .connected, !viewModel.isRejoining,
+                        viewModel.disconnectTask == nil {
+                        viewModel.requestRejoin(reason: "LiveKit disconnected")
                     }
                     viewModel.isReconnecting = false
                     RelayLog.calls.warning(

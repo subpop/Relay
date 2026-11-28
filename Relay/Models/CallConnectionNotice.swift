@@ -22,6 +22,9 @@ import Foundation
 enum CallConnectionNotice: Equatable {
     /// The Mac has no network path.
     case offline
+    /// Our membership or media session was lost; joining again with a
+    /// fresh membership.
+    case rejoining
     /// LiveKit lost the media connection and is re-establishing it.
     case reconnecting
     /// Briefly confirms recovery after reconnecting.
@@ -30,9 +33,11 @@ enum CallConnectionNotice: Equatable {
     /// The notice for the current conditions, most serious first, or nil
     /// when the call is healthy.
     static func current(
-        isNetworkConnected: Bool, isReconnecting: Bool, recentlyReconnected: Bool
+        isNetworkConnected: Bool, isRejoining: Bool = false, isReconnecting: Bool,
+        recentlyReconnected: Bool
     ) -> CallConnectionNotice? {
         if !isNetworkConnected { return .offline }
+        if isRejoining { return .rejoining }
         if isReconnecting { return .reconnecting }
         if recentlyReconnected { return .reconnected }
         return nil
@@ -44,6 +49,10 @@ enum CallConnectionNotice: Equatable {
             String(
                 localized: "You’re offline. Relay will reconnect when your network returns.",
                 comment: "Banner over a call when the Mac has no network connection")
+        case .rejoining:
+            String(
+                localized: "Rejoining the call…",
+                comment: "Banner over a call while Relay joins it again after losing its place in it")
         case .reconnecting:
             String(
                 localized: "Reconnecting to the call…",
@@ -58,6 +67,7 @@ enum CallConnectionNotice: Equatable {
     var systemImage: String {
         switch self {
         case .offline: "wifi.slash"
+        case .rejoining: "arrow.clockwise"
         case .reconnecting: "arrow.triangle.2.circlepath"
         case .reconnected: "checkmark.circle.fill"
         }
