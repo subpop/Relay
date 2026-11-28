@@ -361,6 +361,8 @@ final class CallViewModel: CallViewModelProtocol {
                 if selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
             }
 
+            // A hang-up while joining already ended the call.
+            if disconnectTask != nil { throw CancellationError() }
             isLocalCameraEnabled = withVideo
             isLocalMicrophoneEnabled = true
             state = .connected
@@ -380,6 +382,15 @@ final class CallViewModel: CallViewModelProtocol {
                 "Connected to call SFUs=\(1 + self.subscriptionRooms.count, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
             )
         } catch {
+            // Hanging up while joining disconnects LiveKit under us, so the
+            // join step in flight fails (e.g. "connectionState is
+            // .disconnected"). That isn't a failure: the hang-up already
+            // left the slot and tore the call down.
+            if disconnectTask != nil {
+                RelayLog.calls.info(
+                    "Join stopped by hang-up room=\(self.roomID, privacy: .private(mask: .hash))")
+                throw CancellationError()
+            }
             // The native WebRTC audio engine returns -9000
             // (kAudioEngineErrorInsufficientDevicePermission) when
             // microphone access is denied. The LiveKit SDK wraps this in a

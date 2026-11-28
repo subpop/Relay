@@ -54,6 +54,8 @@ final class CallManager {
             isPreparingCredentials = false
             openWindow(id: "call")
             try await viewModel.connect()
+        } catch is CancellationError {
+            // Hung up while joining; the hang-up already ended the call.
         } catch {
             errorReporter.report(.callFailed(error.localizedDescription))
             await endCall()
