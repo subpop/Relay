@@ -1671,7 +1671,8 @@ final class RelayClient {
             },
             onEnd: { [weak self] in
                 self?.callService?.endCall(roomId: matrixRoomId)
-            })
+            },
+            isNetworkConnected: { [weak self] in self?.isNetworkConnected ?? true })
     }
 
     // MARK: - Room Administration

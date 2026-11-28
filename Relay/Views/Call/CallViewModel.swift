@@ -142,6 +142,29 @@ final class CallViewModel: CallViewModelProtocol {
     /// Called once the call has ended, however it ended.
     @ObservationIgnored
     private let onEnd: @MainActor () -> Void
+    /// Whether the Mac has a network path. Reads an observable property,
+    /// so views showing ``connectionNotice`` update when it changes.
+    @ObservationIgnored
+    private let isNetworkConnected: @MainActor () -> Bool
+
+    // MARK: - Connection Health
+
+    /// LiveKit is re-establishing the publishing room's connection.
+    private(set) var isReconnecting = false
+    /// Recovery from a reconnect happened moments ago.
+    private(set) var recentlyReconnected = false
+    @ObservationIgnored
+    private var reconnectingSince: ContinuousClock.Instant?
+    @ObservationIgnored
+    private var reconnectedNoticeTask: Task<Void, Never>?
+
+    /// The connection banner to show, or nil when the call is healthy.
+    var connectionNotice: CallConnectionNotice? {
+        guard state == .connecting || state == .connected else { return nil }
+        return .current(
+            isNetworkConnected: isNetworkConnected(), isReconnecting: isReconnecting,
+            recentlyReconnected: recentlyReconnected)
+    }
 
     // MARK: - Live Captions
 
@@ -258,6 +281,7 @@ final class CallViewModel: CallViewModelProtocol {
     ///   - localUserId: Our Matrix user ID, for diagnostics.
     ///   - displayName: Matrix display name lookup for call members.
     ///   - onEnd: Called once the call ends.
+    ///   - isNetworkConnected: Whether the Mac has a network path.
     init(
         coordinator: RTCCallCoordinator,
         application: CallApplication,
@@ -265,7 +289,8 @@ final class CallViewModel: CallViewModelProtocol {
         isRoomEncrypted: Bool,
         localUserId: String,
         displayName: @escaping @MainActor (UserId) -> String?,
-        onEnd: @escaping @MainActor () -> Void
+        onEnd: @escaping @MainActor () -> Void,
+        isNetworkConnected: @escaping @MainActor () -> Bool = { true }
     ) {
         LiveKitLogBridgeInstaller.install()
         self.coordinator = coordinator
@@ -275,6 +300,7 @@ final class CallViewModel: CallViewModelProtocol {
         self.localUserId = localUserId
         self.displayName = displayName
         self.onEnd = onEnd
+        self.isNetworkConnected = isNetworkConnected
 
         let delegate = Delegate(viewModel: self)
         self.delegate = delegate
@@ -409,6 +435,36 @@ final class CallViewModel: CallViewModelProtocol {
             await coordinator.leave(reason: RTCLeaveReason(code: leaveCode))
             await tearDown()
             throw error
+        }
+    }
+
+    // MARK: - Connection health
+
+    /// LiveKit started reconnecting the publishing room.
+    fileprivate func mediaConnectionLost() {
+        reconnectedNoticeTask?.cancel()
+        recentlyReconnected = false
+        isReconnecting = true
+        if reconnectingSince == nil { reconnectingSince = .now }
+    }
+
+    /// The publishing room is connected. After a reconnect, log how long
+    /// media was down and confirm recovery for a few seconds.
+    fileprivate func mediaConnectionRestored() {
+        guard isReconnecting else { return }
+        isReconnecting = false
+        if let reconnectingSince {
+            let seconds = (ContinuousClock.now - reconnectingSince) / .seconds(1)
+            RelayLog.calls.info(
+                "Call reconnected after \(seconds, format: .fixed(precision: 1), privacy: .public)s room=\(self.roomID, privacy: .private(mask: .hash))")
+        }
+        reconnectingSince = nil
+        recentlyReconnected = true
+        reconnectedNoticeTask?.cancel()
+        reconnectedNoticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.recentlyReconnected = false
         }
     }
 
@@ -1093,14 +1149,17 @@ final class CallViewModel: CallViewModelProtocol {
                     if viewModel.state != .connected {
                         viewModel.state = .connected
                     }
+                    viewModel.mediaConnectionRestored()
                 case .disconnected:
                     if viewModel.state == .connected {
                         viewModel.state = .disconnected
                     }
+                    viewModel.isReconnecting = false
                     RelayLog.calls.warning(
                         "LiveKit connection disconnected previous=\(Self.describe(oldValue), privacy: .public) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                     )
                 case .reconnecting:
+                    viewModel.mediaConnectionLost()
                     RelayLog.calls.warning(
                         "Call reconnecting room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                     )

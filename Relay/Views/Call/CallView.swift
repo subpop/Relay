@@ -193,6 +193,29 @@ struct CallView: View {
                     detail: message
                 )
             }
+
+            // Connection banner. No animation: animated overlays here
+            // previously tripped AppKit's constraint-update fault.
+            if let notice = viewModel.connectionNotice {
+                // Sit below the 1:1 participant name capsule by reserving
+                // its space.
+                let belowNameBar = viewModel.state == .connected
+                    && viewModel.participants.count < 2
+                VStack(spacing: 8) {
+                    if belowNameBar {
+                        participantNameBar.hidden()
+                    }
+                    CallConnectionBanner(notice: notice)
+                        .padding(.top, belowNameBar ? 0 : nil)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: viewModel.connectionNotice) { _, notice in
+            if let notice {
+                AccessibilityNotification.Announcement(notice.message).post()
+            }
         }
         .frame(minWidth: 320, minHeight: 480)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -954,4 +977,18 @@ private struct ParticipantTile: View {
         .task {
             try? await vm.connect()
         }
+}
+
+#Preview("Reconnecting") {
+    let vm = PreviewCallViewModel()
+    vm.state = .connected
+    vm.localParticipantID = "@preview:matrix.org"
+    vm.participants = [
+        CallParticipant(
+            id: "@alice:matrix.org", displayName: "Alice Smith",
+            isCameraEnabled: true, isMicrophoneEnabled: true, isSpeaking: false),
+    ]
+    vm.connectionNotice = .reconnecting
+    return CallView(viewModel: vm, onDismiss: {})
+        .frame(width: 360, height: 540)
 }

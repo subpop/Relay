@@ -147,6 +147,10 @@ protocol CallViewModelProtocol: AnyObject, Observable {
     /// underlying video track becomes available.
     var videoTrackRevision: UInt { get }
 
+    /// The connection banner to show over the call (offline, reconnecting,
+    /// or a brief "Reconnected"), or nil when the connection is healthy.
+    var connectionNotice: CallConnectionNotice? { get }
+
     /// Joins the call: publishes our membership, connects to the call's
     /// SFUs, installs encryption keys, then starts media.
     func connect() async throws

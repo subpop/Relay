@@ -28,6 +28,7 @@ final class PreviewCallViewModel: CallViewModelProtocol {
     var isLocalMicrophoneEnabled: Bool = false
     var localParticipantID: String? = nil
     var videoTrackRevision: UInt = 0
+    var connectionNotice: CallConnectionNotice? = nil
     var connectingPhase: String? = nil
     var availableCameras: [CameraDevice] = [
         CameraDevice(id: "builtin", name: "FaceTime HD Camera", kind: .builtIn),

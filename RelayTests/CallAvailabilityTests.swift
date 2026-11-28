@@ -145,3 +145,32 @@ struct CallJoinChoiceTests {
         #expect(ongoing.title(for: .video) == "Join with Video")
     }
 }
+
+@Suite
+struct CallConnectionNoticeTests {
+    /// Network up, LiveKit reconnecting, recently reconnected → notice.
+    nonisolated static let cases: [(Bool, Bool, Bool, CallConnectionNotice?)] = [
+        (true, false, false, nil),
+        (false, false, false, .offline),
+        // No network outranks LiveKit's own state.
+        (false, true, false, .offline),
+        (true, true, false, .reconnecting),
+        (true, true, true, .reconnecting),
+        (true, false, true, .reconnected),
+    ]
+
+    @Test(arguments: cases)
+    func mostSeriousConditionWins(
+        network: Bool, reconnecting: Bool, recent: Bool, expected: CallConnectionNotice?
+    ) {
+        #expect(CallConnectionNotice.current(
+            isNetworkConnected: network, isReconnecting: reconnecting,
+            recentlyReconnected: recent) == expected)
+    }
+
+    @Test func onlyRecoveryIsNotAWarning() {
+        #expect(CallConnectionNotice.offline.isWarning)
+        #expect(CallConnectionNotice.reconnecting.isWarning)
+        #expect(!CallConnectionNotice.reconnected.isWarning)
+    }
+}
