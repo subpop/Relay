@@ -131,6 +131,11 @@ final class CallViewModel: CallViewModelProtocol {
     private var ownKey: RTCMediaKey?
     @ObservationIgnored
     private var eventsTask: Task<Void, Never>?
+    /// The in-flight hang-up, so a second `disconnect()` (End Call, then
+    /// the window closing) waits for it instead of disconnecting LiveKit
+    /// before the leave is sent and the delayed leave cancelled.
+    @ObservationIgnored
+    private var disconnectTask: Task<Void, Never>?
     /// Matrix display name for a member's user ID.
     @ObservationIgnored
     private let displayName: @MainActor (UserId) -> String?
@@ -509,6 +514,16 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     func disconnect() async {
+        if let disconnectTask {
+            await disconnectTask.value
+            return
+        }
+        let task = Task { await performDisconnect() }
+        disconnectTask = task
+        await task.value
+    }
+
+    private func performDisconnect() async {
         RelayLog.calls.info(
             "Disconnected from call room=\(self.roomID, privacy: .private(mask: .hash))"
         )
