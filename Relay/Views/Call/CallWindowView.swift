@@ -24,6 +24,9 @@ final class CallManager {
     var activeCallViewModel: (any CallViewModelProtocol)?
     var isPreparingCredentials: Bool = false
     var callRoomId: String?
+    /// A hang-up still finishing after its window closed. A new call
+    /// waits for it, so its leave lands before the next join.
+    @ObservationIgnored private var endingCall: Task<Void, Never>?
 
     /// Whether there is an active or preparing call.
     var hasActiveCall: Bool {
@@ -44,6 +47,7 @@ final class CallManager {
         guard !hasActiveCall, !isPreparingCredentials else { return }
         isPreparingCredentials = true
         callRoomId = roomId
+        await endingCall?.value
         do {
             let viewModel = try await client.prepareCall(roomId: roomId, intent: intent)
             activeCallViewModel = viewModel
@@ -57,7 +61,16 @@ final class CallManager {
     }
 
     func endCall() async {
-        await activeCallViewModel?.disconnect()
+        // Leaving (sending the leave, disconnecting LiveKit) can take a
+        // couple of seconds; it finishes in the background so the window
+        // closes at once instead of looking hung.
+        if let viewModel = activeCallViewModel {
+            let previous = endingCall
+            endingCall = Task {
+                await previous?.value
+                await viewModel.disconnect()
+            }
+        }
         // Defer observable state teardown to the next run-loop iteration.
         // Setting activeCallViewModel = nil swaps the entire CallWindowView
         // body (CallView → Color.black). If that fires during an active
