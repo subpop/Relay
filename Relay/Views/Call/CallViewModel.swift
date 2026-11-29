@@ -352,7 +352,7 @@ final class CallViewModel: CallViewModelProtocol {
 
     func connect() async throws {
         state = .connecting
-        connectingPhase = "Joining call…"
+        connectingPhase = String(localized: "Joining call…")
         RelayLog.calls.info(
             "Connecting to call E2EE=\(self.isE2eeEnabled ? "enabled" : "disabled", privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
         )
@@ -371,7 +371,7 @@ final class CallViewModel: CallViewModelProtocol {
             guard let publishing = snapshot.connections.first(where: \.isPublishing) else {
                 throw CallViewModelError.noPublishingConnection
             }
-            connectingPhase = "Joining call server…"
+            connectingPhase = String(localized: "Joining call server…")
             // Microphone publish waits until our key is installed: frames
             // reaching peers before it would be undecryptable.
             try await room.connect(
@@ -381,15 +381,15 @@ final class CallViewModel: CallViewModelProtocol {
                 roomOptions: Self.roomOptions(keyProvider: keyProvider))
             localParticipantID = room.localParticipant.identity?.stringValue
             if isE2eeEnabled {
-                connectingPhase = "Preparing encryption…"
+                connectingPhase = String(localized: "Preparing encryption…")
                 try await waitForOwnKey()
                 applySenderKeyIndex()
             }
             await reconcileSubscriptions()
 
-            connectingPhase = "Starting camera & microphone…"
+            connectingPhase = String(localized: "Starting camera & microphone…")
             leaveCode = CallApplication.LeaveCode.mediaError
-            connectingPhase = "Starting camera & microphone…"
+            connectingPhase = String(localized: "Starting camera & microphone…")
             await refreshCameras()
             // Prefer the last-used camera if it's still present; otherwise let
             // LiveKit pick the system default.
@@ -450,7 +450,7 @@ final class CallViewModel: CallViewModelProtocol {
             // generic message, so surface a clearer description instead.
             let message: String
             if error.localizedDescription.contains("-9000") {
-                message = "Microphone access was denied. Grant access in System Settings › Privacy & Security."
+                message = String(localized: "Microphone access was denied. Grant access in System Settings › Privacy & Security.")
             } else {
                 message = error.localizedDescription
             }
@@ -604,7 +604,7 @@ final class CallViewModel: CallViewModelProtocol {
         guard disconnectTask == nil else { return }
         isRejoining = false
         rejoinTask = nil
-        state = .failed("You were disconnected from the call.")
+        state = .failed(String(localized: "You were disconnected from the call."))
         await coordinator.leave(reason: RTCLeaveReason(code: CallApplication.LeaveCode.transportError))
         await tearDown()
     }
@@ -671,7 +671,7 @@ final class CallViewModel: CallViewModelProtocol {
             guard state == .connected || state == .connecting else { return }
             switch end {
             case .left(_, let code) where code == RTCLeaveReason.Code.slotClosed:
-                state = .failed("Calls were turned off in this room.")
+                state = .failed(String(localized: "Calls were turned off in this room."))
             default:
                 state = .disconnected
             }
@@ -1619,9 +1619,9 @@ enum CallViewModelError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noPublishingConnection:
-            return "No call server could be reached for your media. Try again."
+            return String(localized: "No call server could be reached for your media. Try again.")
         case .missingLocalKey:
-            return "The call's encryption key wasn't ready, so media wasn't sent. Try again."
+            return String(localized: "The call's encryption key wasn't ready, so media wasn't sent. Try again.")
         }
     }
 }

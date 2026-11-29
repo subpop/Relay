@@ -173,15 +173,15 @@ struct InspectorPermissionsTab: View {
         GroupBox {
             VStack(spacing: 0) {
                 powerLevelRow(
-                    label: "Enable calls",
-                    info: "The power level required to enable or disable calls in this room. Until set, this follows \"Change settings\".",
+                    label: String(localized: "Enable calls"),
+                    info: String(localized: "The power level required to enable or disable calls in this room. Until set, this follows \"Change settings\"."),
                     value: current.effectiveRTCSlot,
                     onChange: { save(current, rtcSlot: $0) }
                 )
                 Divider().padding(.vertical, 4)
                 powerLevelRow(
-                    label: "Join calls",
-                    info: "The power level required to join a call in this room. Until set, this follows \"Send messages\".",
+                    label: String(localized: "Join calls"),
+                    info: String(localized: "The power level required to join a call in this room. Until set, this follows \"Send messages\"."),
                     value: current.effectiveRTCMember,
                     onChange: { save(current, rtcMember: $0) }
                 )

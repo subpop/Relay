@@ -99,10 +99,12 @@ struct InspectorSecurityTab: View {
                 SecurityStatusRow(
                     icon: setting.isEnabled ? "phone.fill" : "phone.down",
                     color: setting.isEnabled ? .green : .secondary,
-                    title: setting.isEnabled ? "Calls Allowed" : "Calls Off",
+                    title: setting.isEnabled
+                        ? String(localized: "Calls Allowed")
+                        : String(localized: "Calls Off"),
                     detail: setting.isEnabled
-                        ? "Members can start and join calls in this room."
-                        : "Calls are turned off in this room. A room admin can turn them on."
+                        ? String(localized: "Members can start and join calls in this room.")
+                        : String(localized: "Calls are turned off in this room. A room admin can turn them on.")
                 )
                 .padding(.vertical, 2)
             }
