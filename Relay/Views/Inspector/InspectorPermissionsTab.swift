@@ -81,19 +81,19 @@ struct InspectorPermissionsTab: View {
         GroupBox {
             VStack(spacing: 0) {
                 powerLevelRow(
-                    label: "Change name",
+                    label: String(localized: "Change name"),
                     value: current.roomName,
                     onChange: { save(current, roomName: $0) }
                 )
                 Divider().padding(.vertical, 4)
                 powerLevelRow(
-                    label: "Change topic",
+                    label: String(localized: "Change topic"),
                     value: current.roomTopic,
                     onChange: { save(current, roomTopic: $0) }
                 )
                 Divider().padding(.vertical, 4)
                 powerLevelRow(
-                    label: "Change avatar",
+                    label: String(localized: "Change avatar"),
                     value: current.roomAvatar,
                     onChange: { save(current, roomAvatar: $0) }
                 )
@@ -113,19 +113,19 @@ struct InspectorPermissionsTab: View {
         GroupBox {
             VStack(spacing: 0) {
                 powerLevelRow(
-                    label: "Invite users",
+                    label: String(localized: "Invite users"),
                     value: current.invite,
                     onChange: { save(current, invite: $0) }
                 )
                 Divider().padding(.vertical, 4)
                 powerLevelRow(
-                    label: "Remove users",
+                    label: String(localized: "Remove users"),
                     value: current.kick,
                     onChange: { save(current, kick: $0) }
                 )
                 Divider().padding(.vertical, 4)
                 powerLevelRow(
-                    label: "Ban users",
+                    label: String(localized: "Ban users"),
                     value: current.ban,
                     onChange: { save(current, ban: $0) }
                 )
@@ -145,14 +145,14 @@ struct InspectorPermissionsTab: View {
         GroupBox {
             VStack(spacing: 0) {
                 powerLevelRow(
-                    label: "Send messages",
+                    label: String(localized: "Send messages"),
                     value: current.eventsDefault,
                     onChange: { save(current, eventsDefault: $0) }
                 )
                 Divider().padding(.vertical, 4)
                 powerLevelRow(
-                    label: "Delete messages",
-                    info: "The power level required to delete another user's message.",
+                    label: String(localized: "Delete messages"),
+                    info: String(localized: "The power level required to delete another user's message."),
                     value: current.redact,
                     onChange: { save(current, redact: $0) }
                 )
@@ -172,15 +172,15 @@ struct InspectorPermissionsTab: View {
         GroupBox {
             VStack(spacing: 0) {
                 powerLevelRow(
-                    label: "New members",
-                    info: "The power level automatically assigned to users when they join this room.",
+                    label: String(localized: "New members"),
+                    info: String(localized: "The power level automatically assigned to users when they join this room."),
                     value: current.usersDefault,
                     onChange: { save(current, usersDefault: $0) }
                 )
                 Divider().padding(.vertical, 4)
                 powerLevelRow(
-                    label: "Change settings",
-                    info: "The default power level required to send state events (e.g. room settings) that don't have a specific override above.",
+                    label: String(localized: "Change settings"),
+                    info: String(localized: "The default power level required to send state events (e.g. room settings) that don't have a specific override above."),
                     value: current.stateDefault,
                     onChange: { save(current, stateDefault: $0) }
                 )

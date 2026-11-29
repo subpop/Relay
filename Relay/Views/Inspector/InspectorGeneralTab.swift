@@ -477,10 +477,12 @@ struct InspectorGeneralTab: View {
                 SecurityStatusRow(
                     icon: details.isPublic ? "globe" : "eye.slash",
                     color: details.isPublic ? .blue : .secondary,
-                    title: details.isPublic ? "Public Directory" : "Private",
+                    title: details.isPublic
+                        ? String(localized: "Public Directory", comment: "Directory status: listed in the public directory")
+                        : String(localized: "Private", comment: "Directory status: not listed in the public directory"),
                     detail: details.isPublic
-                        ? "This \(entityName) appears in the public directory."
-                        : "This \(entityName) is hidden from the public directory."
+                        ? String(localized: "This \(entityName) appears in the public directory.", comment: "Directory status detail when listed; the placeholder is 'room' or 'space'")
+                        : String(localized: "This \(entityName) is hidden from the public directory.", comment: "Directory status detail when not listed; the placeholder is 'room' or 'space'")
                 )
                 .padding(.vertical, 2)
             }

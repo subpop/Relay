@@ -35,10 +35,12 @@ struct SettingsEncryptionTab: View {
                 SecurityStatusRow(
                     icon: isSessionVerified ? "checkmark.shield.fill" : "xmark.shield.fill",
                     color: isSessionVerified ? .green : .red,
-                    title: isSessionVerified ? "Session Verified" : "Session Not Verified",
+                    title: isSessionVerified
+                        ? String(localized: "Session Verified", comment: "Session verification status: this device is verified")
+                        : String(localized: "Session Not Verified", comment: "Session verification status: this device is not verified"),
                     detail: isSessionVerified
-                        ? "This device has been verified by another session."
-                        : "Verify this session from another device to enable cross-signing."
+                        ? String(localized: "This device has been verified by another session.", comment: "Session verification status detail when verified")
+                        : String(localized: "Verify this session from another device to enable cross-signing.", comment: "Session verification status detail when not verified")
                 )
             } header: {
                 Text("Identity Verification")
@@ -84,10 +86,12 @@ struct SettingsEncryptionTab: View {
                 SecurityStatusRow(
                     icon: isRecoveryEnabled ? "key.fill" : "key",
                     color: isRecoveryEnabled ? .green : .orange,
-                    title: isRecoveryEnabled ? "Recovery Enabled" : "Recovery Not Set Up",
+                    title: isRecoveryEnabled
+                        ? String(localized: "Recovery Enabled", comment: "Account recovery status: a recovery key is set up")
+                        : String(localized: "Recovery Not Set Up", comment: "Account recovery status: no recovery key yet"),
                     detail: isRecoveryEnabled
-                        ? "You can recover your encrypted messages if you lose all sessions."
-                        : "Set up a recovery key to protect against losing access to your messages."
+                        ? String(localized: "You can recover your encrypted messages if you lose all sessions.", comment: "Account recovery status detail when set up")
+                        : String(localized: "Set up a recovery key to protect against losing access to your messages.", comment: "Account recovery status detail when not set up")
                 )
             } header: {
                 Text("Account Recovery")
