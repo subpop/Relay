@@ -21,22 +21,22 @@
 
     <h2>Before you capture</h2>
 
-    <p>If the Call button is unavailable, hold the pointer over it to see why. Relay disables it when your homeserver doesn't support stable MatrixRTC, when calls aren't enabled in the room and you can't enable them, or when you don't have permission to join calls. None of these is a bug in Relay; see <a href="making-calls.html">Make and join calls</a>.</p>
+    <p>If the Call button is unavailable, hold the pointer over it to see why. Relay disables it when your homeserver doesn't support stable MatrixRTC (including delayed and sticky events), when calls aren't enabled in the room and you can't enable them, or when you don't have permission to join calls. None of these is a bug in Relay; see <a href="making-calls.html">Make and join calls</a>.</p>
 
     <h2>Quick capture (3 minutes)</h2>
 
-    <p>Relay logs call diagnostics to unified logging (subsystem <code>app.subpop.Relay</code>, category <code>Call</code>). Capture them while you reproduce the issue:</p>
+    <p>Relay logs call diagnostics to unified logging: the call window under subsystem <code>app.subpop.Relay</code>, category <code>Calls</code>, and call membership and encryption under subsystem <code>app.subpop.MatrixKit</code>, categories starting with <code>RTC</code>. Capture them while you reproduce the issue:</p>
 
     <ol>
         <li>Open Terminal and start streaming Relay's call logs to a file:
-            <pre><code>log stream --predicate 'subsystem == "app.subpop.Relay" AND category == "Call"' --level debug &gt; relay-call-trace.log</code></pre>
+            <pre><code>log stream --predicate '(subsystem == "app.subpop.Relay" AND category == "Calls") OR (subsystem == "app.subpop.MatrixKit" AND category BEGINSWITH "RTC")' --level debug &gt; relay-call-trace.log</code></pre>
         </li>
         <li>Leave Terminal running and reproduce the failing call in Relay.</li>
         <li>Once the call has failed (or you have media issues), stop the stream with <kbd>&#x2303;C</kbd>.</li>
         <li>Attach <code>relay-call-trace.log</code> to your bug report.</li>
     </ol>
 
-    <p>That capture is everything the developers need to triage a calling problem. (You can also browse the same logs in Console.app: search for subsystem <code>app.subpop.Relay</code>, category <code>Call</code>.)</p>
+    <p>That capture is everything the developers need to triage a calling problem. (You can also browse the same logs in Console.app: search for subsystem <code>app.subpop.Relay</code>, category <code>Calls</code>, and subsystem <code>app.subpop.MatrixKit</code>, categories <code>RTCMembership</code>, <code>RTCSession</code> and <code>RTCEncryption</code>.)</p>
 
     <h2>What's in the capture</h2>
 
@@ -44,7 +44,7 @@
 
     <p>Sample line:</p>
 
-    <pre><code>2026-09-28 09:12:44.101 Df relay[1234:abcd] [app.subpop.Relay:Call] Connected to call SFUs=2 room=&lt;private&gt;</code></pre>
+    <pre><code>2026-09-28 09:12:44.101 Df relay[1234:abcd] [app.subpop.Relay:Calls] Connected to call SFUs=2 room=&lt;private&gt;</code></pre>
 
     <h2>What's safe to share</h2>
 
@@ -119,6 +119,18 @@
                 <td>Media arrived before that participant's encryption key. It's normal for a moment after someone joins; if it persists, their key never reached you.</td>
             </tr>
             <tr>
+                <td><code>Started key distribution members=0</code> while others are in the call</td>
+                <td>Relay can't see anyone else's call membership, so no one receives your key and you receive no one's. If <code>Resolved session entries=0</code> also appears, your homeserver isn't delivering call memberships as sticky events.</td>
+            </tr>
+            <tr>
+                <td><code>Membership not counted:</code> &hellip;</td>
+                <td>Someone's call membership was ignored, with the reason: for example it expired, or it wasn't encrypted in an encrypted room.</td>
+            </tr>
+            <tr>
+                <td><code>Key not sent:</code> or <code>Key rejected:</code> &hellip;</td>
+                <td>An encryption key was skipped, with the reason: for example the other session isn't cross-signed, or its device couldn't be found.</td>
+            </tr>
+            <tr>
                 <td><code>E2EE failure on &hellip; track</code></td>
                 <td>Media arrived but couldn't be decrypted with the keys Relay has. Your app and the participant's derive different keys or use different key indices.</td>
             </tr>
@@ -129,6 +141,27 @@
         </tbody>
     </table>
 
+    <h3>Recovery signals</h3>
+    <p>These show how a call coped with a network problem.</p>
+    <table>
+        <thead>
+            <tr><th>Look for</th><th>What it means</th></tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td><code>Call reconnecting</code> then <code>Call reconnected after N s</code></td>
+                <td>The media connection dropped and came back by itself.</td>
+            </tr>
+            <tr>
+                <td><code>Own membership no longer in the session</code></td>
+                <td>The outage lasted long enough that your homeserver ended your call membership.</td>
+            </tr>
+            <tr>
+                <td><code>Rejoining call:</code> then <code>Call rejoined after N s</code></td>
+                <td>Relay joined the call again with a fresh membership. <code>Rejoin attempt N failed</code> lines show retries.</td>
+            </tr>
+        </tbody>
+    </table>
     <h3>Patterns worth flagging in a bug report</h3>
 
     <p>These specific event sequences point to a known class of failure:</p>
@@ -143,7 +176,7 @@
 
     <p>For really hard cases (the call server rejects the connection with no useful error, or the connection never finishes setting up) the maintainers sometimes need the low-level RTC trace from inside the LiveKit SDK on top of the call capture above. Widen the predicate to the whole app subsystem:</p>
 
-    <pre><code>log stream --predicate 'subsystem == "app.subpop.Relay"' \
+    <pre><code>log stream --predicate 'subsystem == "app.subpop.Relay" OR subsystem == "app.subpop.MatrixKit"' \
            --level debug &gt; relay-call-trace.log</code></pre>
 
     <p>Stop with <kbd>&#x2303;C</kbd> once the call has failed, then share <code>relay-call-trace.log</code>.</p>
@@ -155,7 +188,7 @@
     <p>File an issue at <a href="https://github.com/subpop/Relay/issues">github.com/subpop/Relay/issues</a> or message <a href="https://matrix.to/#/#relayapp:matrix.org">#relayapp:matrix.org</a>. Please include:</p>
 
     <ul>
-        <li>The <code>relay-call-trace.log</code> capture (Call category; wider app-subsystem capture for hard cases)</li>
+        <li>The <code>relay-call-trace.log</code> capture (call categories; wider subsystem capture for hard cases)</li>
         <li>Your homeserver hostname (e.g. <code>matrix.example.org</code>)</li>
         <li>Whether other clients with stable MatrixRTC support succeed at calling on the same account</li>
         <li>A one-line description of what you saw: "fails to connect", "connects but no audio", "connects but no video", etc.</li>

@@ -18,7 +18,7 @@
     <h1>Make and join calls</h1>
 
     <h2>About MatrixRTC calls</h2>
-    <p>Relay uses MatrixRTC with LiveKit for audio and video calls. Calls are end-to-end encrypted in encrypted rooms. To make calls, your homeserver must support stable MatrixRTC, including delayed events, and have a LiveKit call server. Relay checks this automatically and rechecks it while it runs, so calls become available as soon as your homeserver is updated.</p>
+    <p>Relay uses MatrixRTC with LiveKit for audio and video calls. Calls are end-to-end encrypted in encrypted rooms. To make calls, your homeserver must support stable MatrixRTC, including delayed events and sticky events, and have a LiveKit call server. Relay checks this automatically and rechecks it while it runs, so calls become available as soon as your homeserver is updated.</p>
 
     <h2>Start a call</h2>
     <ol>
@@ -41,6 +41,9 @@
         <li>Otherwise, the Call button is unavailable. Hold the pointer over it to see why, and ask a room admin to enable calls.</li>
     </ul>
     <p>If a room becomes encrypted after calls were enabled, its call settings need updating before calls work again. A room admin can do this by clicking the Call button.</p>
+    <h2>Turn calls on or off</h2>
+    <p>To turn calls on or off without starting one, open the room's inspector, choose the <strong>Security</strong> tab, and use <strong>Allow Calls</strong> in the Calls section. Turning calls off ends any call in progress in the room.</p>
+    <p>Who can turn calls on or off, and who can join them, is set in the <strong>Permissions</strong> tab under <strong>Calls</strong>. Until changed, turning calls on follows <strong>Change settings</strong> and joining follows <strong>Send messages</strong>.</p>
 
     <h2>Call controls</h2>
     <p>The call window has a translucent floating control bar at the bottom:</p>
@@ -62,6 +65,15 @@
 
     <h2>Connection phases</h2>
     <p>When connecting, Relay shows step indicators as it contacts the call server and sets up the media connection. This typically takes a few seconds.</p>
+    <h2>If your connection drops</h2>
+    <p>Relay keeps the call window open and recovers by itself when the network comes back. A banner at the top of the call says what's happening:</p>
+    <ul>
+        <li><strong>You're offline:</strong> your Mac has no network connection.</li>
+        <li><strong>Reconnecting to the call:</strong> the media connection is being re-established, for example after switching networks.</li>
+        <li><strong>Rejoining the call:</strong> the outage lasted long enough that the call let you go; Relay is joining again.</li>
+        <li><strong>Reconnected:</strong> the call is back.</li>
+    </ul>
+    <p>If Relay can't rejoin after several tries, the call ends with "You were disconnected from the call." Start or join it again from the room.</p>
 
     <div class="callout important">
         <p><strong class="callout-label">Important: </strong>If Relay shows a permissions error, you may need to grant microphone and camera access in System Settings &gt; Privacy &amp; Security.</p>
