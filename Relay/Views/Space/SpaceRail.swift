@@ -52,7 +52,11 @@ struct SpaceRail: View {
     private func subSpaces(of parentId: String) -> [RoomRowData] {
         let descendants = SpacesClient.descendantIds(
             of: RoomId(unchecked: parentId), children: spaceChildren)
-        return spaces.filter { descendants.contains(RoomId(unchecked: $0.id)) }
+        return spaces
+            .filter { descendants.contains(RoomId(unchecked: $0.id)) }
+            .sorted {
+                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
     }
 
     /// Whether a top-level space should show its sub-spaces (the space itself or any
