@@ -351,6 +351,7 @@ private struct JoinedRoomListRow: View {
             }
             .swipeActions(edge: .trailing) {
                 Button("Leave", systemImage: "door.right.hand.open", role: .destructive, action: onLeave)
+                    .disabled(room.isLeaving)
             }
             .contextMenu {
                 Button(
@@ -360,6 +361,7 @@ private struct JoinedRoomListRow: View {
                 )
                 Divider()
                 Button("Leave", systemImage: "door.right.hand.open", role: .destructive, action: onLeave)
+                    .disabled(room.isLeaving)
             }
     }
 }

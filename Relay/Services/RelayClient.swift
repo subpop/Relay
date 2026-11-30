@@ -289,6 +289,9 @@ final class RelayClient {
     /// per-render network calls.
     var notificationModeCache: [String: MatrixKit.RoomNotificationMode] = [:]
 
+    /// Room IDs whose leave requests are still in flight.
+    private(set) var leavingRoomIds: Set<String> = []
+
     /// Set when the homeserver rejects our access token (`M_UNKNOWN_TOKEN`),
     /// meaning the session was signed out remotely (e.g. from the
     /// homeserver's session management page). Drives the blocking
@@ -704,6 +707,7 @@ final class RelayClient {
         recentActivity = []
         sessionStartedAt = nil
         notificationModeCache = [:]
+        leavingRoomIds = []
         notificationKeywords = []
         cachedRooms = []
         pendingJoinedRooms = [:]
@@ -891,6 +895,8 @@ final class RelayClient {
     /// Leave a room.
     func leaveRoom(id: String) async throws {
         guard let client else { return }
+        leavingRoomIds.insert(id)
+        defer { leavingRoomIds.remove(id) }
         try await client.rooms.leave(RoomId(unchecked: id))
         pendingJoinedRooms[id] = nil
         syncJoinedRoomIds.remove(id)
@@ -2590,9 +2596,9 @@ final class RelayClient {
             // Best effort: still leave the space itself.
         }
         for childId in leaveChildren {
-            try? await client?.rooms.leave(RoomId(unchecked: childId))
+            try? await leaveRoom(id: childId)
         }
-        try await client?.rooms.leave(RoomId(unchecked: spaceId))
+        try await leaveRoom(id: spaceId)
         return leftovers
     }
 

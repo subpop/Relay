@@ -146,6 +146,18 @@ struct SpaceRail: View {
             selectedSpaceId = space.id
         } label: {
             AvatarView(name: space.name, mxcURL: space.avatarURL, size: 36, shape: AnyShape(.rect(cornerRadius: 36 * 0.22)))
+                .overlay {
+                    if space.isLeaving {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 36, height: 36)
+                            .background(
+                                .ultraThinMaterial,
+                                in: .rect(cornerRadius: 36 * 0.22)
+                            )
+                            .accessibilityLabel("Leaving \(space.name)")
+                    }
+                }
                 .badge(at: .topTrailing) {
                     spaceUnreadBadge(for: space)
                 }
@@ -154,6 +166,7 @@ struct SpaceRail: View {
             Button("Leave Space", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                 onLeaveSpace?(space)
             }
+            .disabled(space.isLeaving)
         }
     }
 
@@ -166,6 +179,18 @@ struct SpaceRail: View {
             selectedSpaceId = space.id
         } label: {
             AvatarView(name: space.name, mxcURL: space.avatarURL, size: 26, shape: AnyShape(.rect(cornerRadius: 26 * 0.22)))
+                .overlay {
+                    if space.isLeaving {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                .ultraThinMaterial,
+                                in: .rect(cornerRadius: 26 * 0.22)
+                            )
+                            .accessibilityLabel("Leaving \(space.name)")
+                    }
+                }
                 .badge(at: .topTrailing) {
                     spaceUnreadBadge(for: space)
                 }
@@ -174,6 +199,7 @@ struct SpaceRail: View {
             Button("Leave Space", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                 onLeaveSpace?(space)
             }
+            .disabled(space.isLeaving)
         }
     }
 

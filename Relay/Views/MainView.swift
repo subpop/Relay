@@ -222,7 +222,7 @@ struct MainView: View {
 
     /// Joined spaces mapped for the rail.
     private var spaceRows: [RoomRowData] {
-        client.spaces.map { RoomRowData.from(room: $0, isMuted: false) }
+        client.spaces.map { RoomRowData.from(room: $0, isMuted: false, client: client) }
     }
 
     // MARK: - Space Rail
