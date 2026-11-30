@@ -294,11 +294,12 @@ create_space() {
 }
 
 # Create a direct message room between two users.
-# Usage: create_dm <key> <creator_username> <other_username>
+# Usage: create_dm <key> <creator_username> <other_username> [invite_only]
 create_dm() {
     local key="$1"
     local creator="$2"
     local other="$3"
+    local invite_only="${4:-false}"
     local token="${TOKENS[$creator]}"
 
     local response
@@ -329,11 +330,13 @@ create_dm() {
 
     ROOMS["$key"]="$room_id"
 
-    # Other user joins
-    curl -s -X POST "${SERVER_URL}/_matrix/client/v3/join/${room_id}" \
-        -H "Authorization: Bearer ${TOKENS[$other]}" \
-        -H "Content-Type: application/json" \
-        -d '{}' >/dev/null
+    if [[ "$invite_only" != true ]]; then
+        # Other user joins
+        curl -s -X POST "${SERVER_URL}/_matrix/client/v3/join/${room_id}" \
+            -H "Authorization: Bearer ${TOKENS[$other]}" \
+            -H "Content-Type: application/json" \
+            -d '{}' >/dev/null
+    fi
 }
 
 # Invite a user to a room and have them join.
@@ -877,6 +880,9 @@ create_room "roadmap"       "casey"  "Roadmap"        "Release planning and mile
 create_dm "dm-alex-priya"   "alex"   "priya"
 create_dm "dm-alex-jordan"  "alex"   "jordan"
 create_dm "dm-alex-morgan"  "alex"   "morgan"
+
+# Pending DM invite for Alex's invite-screen preview.
+create_dm "dm-invite-preview" "casey" "alex" true
 
 step_done
 

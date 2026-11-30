@@ -428,11 +428,26 @@ struct MainView: View {
     /// directory UI.
     private func inviteCard(for room: RelayRoom) -> some View {
         let invite = InviteRowData.from(room: room)
+        let isDirectInvite =
+            room.localUserId.flatMap { room.memberDetails[$0]?.isDirect } == true
+            || invite.inviterUserId == invite.name
+        let commonRooms: [RelayRoom] = {
+            guard isDirectInvite, let inviterId = room.inviterId else { return [] }
+            return client.rooms
+                .filter {
+                    $0.membership == .join
+                        && !$0.isSpace
+                        && $0.memberDetails[inviterId]?.membership == .join
+                }
+                .sorted {
+                    $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+                }
+        }()
         return VStack(spacing: 24) {
             Spacer()
             AvatarView(name: invite.name, mxcURL: invite.avatarURL, size: 80)
             VStack(spacing: 4) {
-                if let inviterUserId = invite.inviterUserId, inviterUserId == invite.name {
+                if let inviterUserId = invite.inviterUserId, isDirectInvite {
                     // DM invite: the room name is just the peer, so show the
                     // peer's name and Matrix ID instead of an "Invited by" line.
                     Text(invite.inviterName ?? invite.name)
@@ -451,6 +466,34 @@ struct MainView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+            }
+            if !commonRooms.isEmpty {
+                VStack(alignment: .center, spacing: 8) {
+                    Label("Rooms in common", systemImage: "person.2")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 6) {
+                            ForEach(commonRooms) { commonRoom in
+                                Text(commonRoom.displayName)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(.background, in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .strokeBorder(.quaternary, lineWidth: 1)
+                                    }
+                            }
+                        }
+                    }
+                    .defaultScrollAnchor(.center, for: .alignment)
+                    .scrollIndicators(.hidden)
+                }
+                .frame(maxWidth: 360, alignment: .center)
             }
             HStack(spacing: 12) {
                 Button("Decline", role: .destructive) {
