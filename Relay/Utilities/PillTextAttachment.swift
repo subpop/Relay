@@ -199,9 +199,7 @@ nonisolated final class PillTextAttachment: NSTextAttachment, @unchecked Sendabl
 
     // MARK: - Attachment Bounds
 
-    /// Extra vertical padding (top + bottom) added to the pill's natural height
-    /// so that the line fragment expands and the pill draws at full size
-    /// without being compressed.
+    /// Extra vertical padding (top + bottom) added to the text line height.
     private static let verticalPadding: CGFloat = 2
 
     /// TextKit 2 attachment bounds. Called by `NSTextLayoutManager` during layout.
@@ -216,20 +214,14 @@ nonisolated final class PillTextAttachment: NSTextAttachment, @unchecked Sendabl
         Self.paddedBounds(pillSize: bounds.size, fontSize: pillFontSize)
     }
 
-    /// Returns attachment bounds with vertical padding so the pill draws
-    /// at its natural size. The y origin centers the padded rect on the font's
-    /// visual midline (midpoint between ascender and descender).
+    /// Returns attachment bounds at the measured pill size, with a minimum
+    /// height two points taller than the text line. The y origin centers the
+    /// capsule on the font's visual midline (midpoint between ascender and
+    /// descender).
     private static func paddedBounds(pillSize: CGSize, fontSize: CGFloat) -> CGRect {
         let font = NSFont.systemFont(ofSize: fontSize)
-        // Cap the attachment height to the font's line box (ascender − descender)
-        // so the pill can never overhang the line it sits on. Without the cap the
-        // padded pill (~18pt) is taller than the ~15.8pt line box, so a pill on
-        // the first line overhangs the ascender and its top is clipped by the
-        // bubble; every pill also reads as vertically tight. Centering the capped
-        // height on the font midline places the pill exactly within
-        // [descender, ascender].
         let lineHeight = font.ascender - font.descender
-        let paddedHeight = min(pillSize.height + verticalPadding, lineHeight)
+        let paddedHeight = max(pillSize.height, lineHeight + verticalPadding)
         let midline = (font.ascender + font.descender) / 2
         let y = midline - paddedHeight / 2
         return CGRect(

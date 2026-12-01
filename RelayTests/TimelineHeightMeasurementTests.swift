@@ -28,7 +28,7 @@ import Testing
 //
 // They cover three independent clipping causes:
 //   1. Fractional container-width wrapping (MessageTextView.sizeThatFits).
-//   2. Mention-pill vertical overhang (PillTextAttachment.paddedBounds).
+//   2. Mention-pill line growth and vertical padding (PillTextAttachment.paddedBounds).
 //   3. Link-preview card height determinism (LinkPreviewView + aspect cache).
 
 @MainActor
@@ -110,19 +110,11 @@ struct TimelineHeightMeasurementTests {
         return src
     }
 
-    // MARK: - 1. Mention-pill line height (must not grow / poke above text)
+    // MARK: - 1. Mention-pill vertical padding
 
-    /// A line containing a mention pill must be no taller than the same line of
-    /// plain text. `PillTextAttachment.paddedBounds` previously sized the pill to
-    /// ~18pt — taller than the ~15.3pt font line box — which grew the pill's line
-    /// fragment ~2pt, stretched the pill image, and pushed the pill's top flush
-    /// against the bubble's inner top edge (reading as a clipped, tight top).
-    /// Capping the attachment to the line box keeps a pill line the same height
-    /// as a normal text line. (TextKit "grow-and-shift" keeps the pill inside the
-    /// used rect either way, so line growth — not a draw-overhang — is the defect.)
-    @Test func mentionPillDoesNotGrowLineHeight() {
-        // The same short message on one line (600pt-wide container) as plain
-        // text and with a leading mention pill.
+    /// A mention line grows by two points so its capsule can have one point of
+    /// additional inset at both the top and bottom.
+    @Test func mentionPillAddsVerticalPaddingToLineHeight() {
         let plain = layout(
             NSAttributedString(string: "Sample User wrote something", attributes: [.font: baseFont]),
             width: 600
@@ -137,29 +129,51 @@ struct TimelineHeightMeasurementTests {
         }
         #expect(foundPill, "Expected the mention to be substituted with a PillTextAttachment")
 
+        let lineGrowth = withPill.usedHeight - plain.usedHeight
         #expect(
-            withPill.usedHeight <= plain.usedHeight + 0.5,
-            "Pill line height \(withPill.usedHeight)pt exceeds plain-text line height \(plain.usedHeight)pt — the pill grows the line and pokes above surrounding text."
+            lineGrowth >= 1.5 && lineGrowth <= 2.5,
+            "Pill line grew by \(lineGrowth)pt instead of approximately 2pt."
         )
     }
 
-    /// Direct unit invariant: a pill's attachment bounds must fit inside the
-    /// font line box (top ≤ ascender, bottom ≥ descender) so it can never
-    /// overhang whatever line it lands on.
-    @Test func pillAttachmentBoundsFitWithinFontLineBox() {
+    /// Attachment bounds add two points to the font line and remain centered
+    /// around its visual midline.
+    @Test func pillAttachmentBoundsAddCenteredVerticalPadding() {
         let pill = PillTextAttachment(
             userId: "@sample:matrix.org", displayName: "Sample User",
             font: baseFont, style: .messageDefault, prefixSigil: "@"
         )
         let bounds = pill.bounds
-        // Baseline-relative, +y up: top = bounds.maxY, bottom = bounds.minY.
+        let lineHeight = baseFont.ascender - baseFont.descender
+        let midline = (baseFont.ascender + baseFont.descender) / 2
         #expect(
-            bounds.maxY <= baseFont.ascender + 0.5,
-            "Pill top \(bounds.maxY) exceeds font ascender \(baseFont.ascender) — overhangs the line box."
+            abs(bounds.height - lineHeight - 2) <= 0.5,
+            "Pill height \(bounds.height)pt does not include 2pt of vertical padding."
         )
         #expect(
-            bounds.minY >= baseFont.descender - 0.5,
-            "Pill bottom \(bounds.minY) is below font descender \(baseFont.descender) — overhangs the line box."
+            abs(bounds.midY - midline) <= 0.5,
+            "Pill midline \(bounds.midY) is not centered on the font midline \(midline)."
+        )
+
+        let labelFont = NSFont.systemFont(ofSize: baseFont.pointSize - 2, weight: .bold)
+        let labelHeight = ("@Sample User" as NSString)
+            .size(withAttributes: [.font: labelFont]).height
+        #expect(
+            bounds.height >= labelHeight + 2,
+            "Pill bounds \(bounds.height)pt leave less than 1pt above and below the \(labelHeight)pt label."
+        )
+    }
+
+    @Test func pillBoundsLeaveSpaceAtTheLabelEdges() {
+        let label = NSTextField(labelWithString: "#Apple")
+        label.font = .systemFont(ofSize: baseFont.pointSize - 2, weight: .bold)
+        let pillSize = PillAttachmentView.measureSize(
+            displayName: "Apple", font: baseFont, prefixSigil: "#"
+        )
+
+        #expect(
+            pillSize.width >= label.intrinsicContentSize.width + 14,
+            "Pill width \(pillSize.width)pt does not allow room for the label and its internal/outer padding."
         )
     }
 
@@ -392,7 +406,7 @@ struct TimelineHeightMeasurementTests {
     }
 
     /// A pill's rendered glyphs must scale with the surrounding font size. The
-    /// pill view draws its label at `fontSize − 1`; rasterizing the view at two
+    /// pill view draws its label at `fontSize − 2`; rasterizing the view at two
     /// font sizes must therefore produce proportionally taller output. If it
     /// does not, the glyphs are drawn at a fixed size and stretch inside the
     /// font-sized attachment bounds — the defect that surfaces once the

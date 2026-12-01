@@ -66,7 +66,7 @@ final class PillAttachmentView: NSView {
         )
         super.init(frame: .zero)
         label.stringValue = pillText
-        label.font = .systemFont(ofSize: fontSize - 1, weight: .bold)
+        label.font = .systemFont(ofSize: fontSize - 2, weight: .bold)
         label.textColor = Self.labelColor(for: style)
         addSubview(label)
         setAccessibilityLabel(pillText)
@@ -116,10 +116,11 @@ final class PillAttachmentView: NSView {
     override func layout() {
         super.layout()
         let size = label.intrinsicContentSize
+        let labelWidth = ceil(size.width + 2)
         label.frame = NSRect(
-            x: (bounds.width - size.width) / 2,
+            x: (bounds.width - labelWidth) / 2,
             y: (bounds.height - size.height) / 2,
-            width: size.width,
+            width: labelWidth,
             height: size.height
         )
     }
@@ -149,21 +150,22 @@ final class PillAttachmentView: NSView {
     // MARK: - Measurement
 
     /// Horizontal padding inside the capsule (leading + trailing).
-    private static let horizontalPadding: CGFloat = 12
+    private static let horizontalPadding: CGFloat = 14
 
     /// Vertical padding inside the capsule (top + bottom).
-    private static let verticalPadding: CGFloat = 1
+    private static let verticalPadding: CGFloat = 2
 
     /// Measures the size the pill will occupy for layout purposes.
     static func measureSize(displayName: String, font: NSFont, prefixSigil: Character? = "@") -> CGSize {
         let text = Self.pillText(displayName: displayName, prefixSigil: prefixSigil) as NSString
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: font.pointSize - 1, weight: .bold),
+            .font: NSFont.systemFont(ofSize: font.pointSize - 2, weight: .bold),
         ]
         let textSize = text.size(withAttributes: attributes)
+        let lineHeight = font.ascender - font.descender
         return CGSize(
             width: ceil(textSize.width + horizontalPadding),
-            height: ceil(textSize.height + verticalPadding)
+            height: max(ceil(textSize.height), lineHeight) + verticalPadding
         )
     }
 
