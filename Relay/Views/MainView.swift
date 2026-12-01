@@ -68,6 +68,20 @@ struct MainView: View {
                 showQuickSwitch = true
             }
         }
+        .onChange(of: callCommandTitles, initial: true) { _, titles in
+            appActions.callCommandTitles = titles
+        }
+        .onChange(of: appActions.requestedCallIntent) { _, intent in
+            guard let intent else { return }
+            appActions.requestedCallIntent = nil
+            guard let room = currentRoom, room.membership == .join else { return }
+            requestCall(
+                in: room, intent: intent,
+                action: CallButtonState(callAvailability, serverName: homeserverName).action)
+        }
+        .onDisappear {
+            appActions.callCommandTitles = nil
+        }
         .onChange(of: client.shouldPresentVerificationSheet) { _, shouldPresent in
             guard shouldPresent else { return }
             client.shouldPresentVerificationSheet = false
@@ -716,6 +730,17 @@ struct MainView: View {
         case .explain: isShowingCallExplanation = true
         case .checking: break
         }
+    }
+
+    /// The File menu's call commands for the selected room: enabled when
+    /// the Call button is, with the same titles.
+    private var callCommandTitles: CallCommandTitles? {
+        guard let room = currentRoom, room.membership == .join,
+              CallButtonState(callAvailability).isEnabled,
+              !callManager.hasActiveCall, !callManager.isPreparingCredentials
+        else { return nil }
+        return CallCommandTitles(
+            video: callJoinChoice.title(for: .video), audio: callJoinChoice.title(for: .audio))
     }
 
     /// The signed-in user's homeserver, named when it can't make calls.
