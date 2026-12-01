@@ -228,15 +228,14 @@ final class RelayCallService {
             canJoin: context.canJoin)
     }
 
-    /// Whether calls are on in `roomId` and whether the local user may
-    /// turn them on or off; nil when the homeserver lacks stable
-    /// MatrixRTC support, since the setting would have no effect.
+    /// Whether calls are on in `roomId`, whether the local user may turn
+    /// them on or off, and whether the homeserver supports calls; nil
+    /// when signed out.
     func callSetting(roomId: RoomId, reader: MatrixStoreReader?) async -> CallSetting? {
-        guard let context = await callSlotContext(roomId: roomId, reader: reader),
-              context.serverSupported
-        else { return nil }
+        guard let context = await callSlotContext(roomId: roomId, reader: reader) else { return nil }
         return CallSetting(
-            isEnabled: context.slot?.status == .open, canChange: context.canOpenSlot)
+            isEnabled: context.slot?.status == .open, canChange: context.canOpenSlot,
+            homeserverSupportsCalls: context.serverSupported)
     }
 
     /// The inputs to a room's call availability: server support, the

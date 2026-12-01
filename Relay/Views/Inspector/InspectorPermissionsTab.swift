@@ -185,6 +185,11 @@ struct InspectorPermissionsTab: View {
                     value: current.effectiveRTCMember,
                     onChange: { save(current, rtcMember: $0) }
                 )
+                if viewModel.callSetting?.homeserverSupportsCalls == false {
+                    Divider().padding(.vertical, 4)
+                    CallsUnsupportedNote()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(.vertical, 2)
         } label: {

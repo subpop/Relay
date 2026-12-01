@@ -1621,8 +1621,7 @@ final class RelayClient {
     }
 
     /// Whether calls are on in `roomId` and whether the local user may
-    /// turn them on or off; nil when the homeserver lacks stable
-    /// MatrixRTC support (see `RelayCallService.callSetting`).
+    /// turn them on or off (see `RelayCallService.callSetting`).
     func callSetting(roomId: String) async -> CallSetting? {
         await callService?.callSetting(roomId: RoomId(unchecked: roomId), reader: storeReader)
     }

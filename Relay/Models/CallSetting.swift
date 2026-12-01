@@ -21,4 +21,7 @@ struct CallSetting: Equatable {
     var isEnabled: Bool
     /// The user may send `m.rtc.slot` state (open or close the slot).
     var canChange: Bool
+    /// The user's homeserver can make calls. The setting is a room
+    /// setting, so it applies to members on other homeservers either way.
+    var homeserverSupportsCalls: Bool
 }

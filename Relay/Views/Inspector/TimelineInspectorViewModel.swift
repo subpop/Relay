@@ -437,7 +437,8 @@ final class TimelineInspectorViewModel {
         vm.details = details
         vm.allMembers = details.members
         if context == .room {
-            vm.callSetting = CallSetting(isEnabled: true, canChange: asAdmin)
+            vm.callSetting = CallSetting(
+                isEnabled: true, canChange: asAdmin, homeserverSupportsCalls: true)
         }
         vm.isLoading = false
         vm.isLoadingNotifications = false
