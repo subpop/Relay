@@ -38,7 +38,9 @@ struct ComposeEmojiPaletteTests {
             rootView: ComposeTextView(
                 text: bindable.text,
                 mentionQuery: bindable.mentionQuery,
+                roomMentionQuery: bindable.roomMentionQuery,
                 insertMentionHandler: bindable.insertMentionHandler,
+                insertRoomMentionHandler: bindable.insertRoomMentionHandler,
                 showEmojiPaletteHandler: bindable.showEmojiPaletteHandler,
                 onSubmit: {},
                 shouldFocus: bindable.shouldFocusTextField))

@@ -54,11 +54,17 @@ final class ComposeViewModel {
     /// The active `@`-query string, or `nil` when autocomplete is inactive.
     var mentionQuery: String?
 
+    /// The active `#`-query string, or `nil` when room autocomplete is inactive.
+    var roomMentionQuery: String?
+
     /// The highlighted row index in the mention suggestion list.
     var mentionSelectedIndex = 0
 
     /// Room members available for `@` mention autocomplete.
     var members: [RoomMemberDetails] = []
+
+    /// Room links tracked alongside the draft.
+    var roomMentions: [RoomMention] = []
 
     // MARK: - UI State
 
@@ -120,6 +126,10 @@ final class ComposeViewModel {
     @ObservationIgnored
     var insertMentionHandler: ((_ userId: String, _ displayName: String) -> Void)?
 
+    /// Closure set by ``ComposeTextView`` to insert a room capsule into the text view.
+    @ObservationIgnored
+    var insertRoomMentionHandler: ((_ roomId: String, _ displayName: String) -> Void)?
+
     /// Called by ``showEmojiPalette()`` to bridge from the view model to the
     /// `ComposeTextView.Coordinator`. Excluded from observation for the same
     /// reason as ``insertMentionHandler``.
@@ -161,6 +171,26 @@ final class ComposeViewModel {
         }
     }
 
+    /// The joined rooms matching the current room-link query.
+    func filteredMentionRooms(from rooms: [RelayRoom]) -> [RelayRoom] {
+        let query = roomMentionQuery ?? ""
+        let joinedRooms = rooms.filter { $0.membership == .join }
+        guard !query.isEmpty else { return Array(joinedRooms.prefix(12)) }
+
+        let searchQuery = Self.mentionSearchKey(query)
+        guard !searchQuery.isEmpty else { return [] }
+        return joinedRooms.filter { room in
+            let searchableValues = [room.displayName] + [
+                room.name,
+                room.canonicalAlias,
+                room.roomId.value,
+            ].compactMap { $0 } + room.altAliases
+            return searchableValues.contains {
+                Self.mentionSearchKey($0).localizedStandardContains(searchQuery)
+            }
+        }
+    }
+
     /// Canonicalizes and folds user-entered text and member fields so
     /// canonically equivalent, diacritic-bearing, and Latin-script variants
     /// match predictably.
@@ -191,6 +221,19 @@ final class ComposeViewModel {
         return true
     }
 
+    /// Confirms the currently highlighted room suggestion.
+    @discardableResult
+    func confirmSelectedRoom(from rooms: [RelayRoom]) -> Bool {
+        let matches = filteredMentionRooms(from: rooms)
+        guard !matches.isEmpty else {
+            roomMentionQuery = nil
+            return false
+        }
+        let index = max(0, min(mentionSelectedIndex, matches.count - 1))
+        selectRoom(matches[index])
+        return true
+    }
+
     /// Opens the system emoji picker for the text field. Does nothing until
     /// the text field exists.
     func showEmojiPalette() {
@@ -207,6 +250,17 @@ final class ComposeViewModel {
         insertMentionHandler?(member.userId.value, displayName)
         mentions.append(Mention(userId: member.userId.value, displayName: displayName))
         mentionQuery = nil
+        roomMentionQuery = nil
+        mentionSelectedIndex = 0
+    }
+
+    /// Inserts a clickable room capsule and tracks it for Matrix.to serialization.
+    func selectRoom(_ room: RelayRoom) {
+        let displayName = room.displayName
+        insertRoomMentionHandler?(room.roomId.value, displayName)
+        roomMentions.append(RoomMention(roomId: room.roomId.value, displayName: displayName))
+        roomMentionQuery = nil
+        mentionQuery = nil
         mentionSelectedIndex = 0
     }
 
@@ -222,6 +276,7 @@ final class ComposeViewModel {
         editingMessage = nil
         text = ""
         mentions = []
+        roomMentions = []
     }
 
     // MARK: - Send
@@ -264,6 +319,7 @@ final class ComposeViewModel {
             let editId = editing.eventId.value
             text = ""
             mentions = []
+            roomMentions = []
             editingMessage = nil
             Task {
                 if sendTypingNotifications {
@@ -282,6 +338,7 @@ final class ComposeViewModel {
             galleriesEnabled: UserDefaults.standard.bool(forKey: Self.galleriesLabsKey))
         text = ""
         mentions = []
+        roomMentions = []
         replyingTo = nil
         attachments = []
         onScrollToBottom?()
@@ -669,7 +726,7 @@ final class ComposeViewModel {
         }
     }
 
-    /// Converts the draft text + mentions into markdown with Matrix.to links.
+    /// Converts the draft text + member and room capsules into Matrix.to links.
     ///
     /// Builds the result in a single forward pass: the original text is
     /// copied segment-by-segment, and each mention's user ID is replaced
@@ -678,24 +735,36 @@ final class ComposeViewModel {
     /// after mutation), duplicate mentions of the same user are each
     /// substituted exactly once.
     func markdownWithMentions() -> String {
-        guard !mentions.isEmpty else { return text }
+        guard !mentions.isEmpty || !roomMentions.isEmpty else { return text }
 
-        // Locate each mention's range in the original text, left-to-right.
-        var ranges: [(range: Range<String.Index>, mention: Mention)] = []
-        var searchStart = text.startIndex
-        for mention in mentions {
-            if let range = text.range(of: mention.userId, range: searchStart..<text.endIndex) {
-                ranges.append((range, mention))
-                searchStart = range.upperBound
-            }
+        // Locate tracked capsule identifiers in the plain-text draft.
+        var ranges: [(range: Range<String.Index>, markdown: String)] = []
+        var searchStarts: [String: String.Index] = [:]
+        let references = mentions.map {
+            (identifier: $0.userId, displayName: $0.displayName)
+        } + roomMentions.map {
+            (identifier: $0.roomId, displayName: $0.displayName)
         }
+        for reference in references {
+            let searchStart = searchStarts[reference.identifier] ?? text.startIndex
+            guard let range = text.range(
+                of: reference.identifier, range: searchStart..<text.endIndex
+            ) else { continue }
+            searchStarts[reference.identifier] = range.upperBound
+            let destination = "https://matrix.to/#/\(reference.identifier)"
+            ranges.append((
+                range,
+                "[\(reference.displayName)](\(destination))"
+            ))
+        }
+        ranges.sort { $0.range.lowerBound < $1.range.lowerBound }
 
         // Build the markdown string in a single forward pass.
         var result = ""
         var cursor = text.startIndex
-        for (range, mention) in ranges {
+        for (range, markdown) in ranges {
             result += text[cursor..<range.lowerBound]
-            result += "[\(mention.displayName)](https://matrix.to/#/\(mention.userId))"
+            result += markdown
             cursor = range.upperBound
         }
         result += text[cursor..<text.endIndex]

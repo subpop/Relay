@@ -330,7 +330,7 @@ struct TimelineHeightMeasurementTests {
 
         #expect(hasPill(resolved))
         #expect(
-            resolved.attribute(.mentionUserID, at: 3, effectiveRange: nil)
+            resolved.attribute(.mentionTargetID, at: 3, effectiveRange: nil)
                 as? String == "@bob:example.com"
         )
     }
@@ -562,4 +562,3 @@ struct TimelineHeightMeasurementTests {
         return host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
     }
 }
-

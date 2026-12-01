@@ -53,7 +53,10 @@ struct ComposeBar: View {
                 composeContent
             }
         }
-        .animation(.easeOut(duration: 0.15), value: compose.mentionQuery != nil)
+        .animation(
+            .easeOut(duration: 0.15),
+            value: compose.mentionQuery != nil || compose.roomMentionQuery != nil
+        )
         .animation(.spring(duration: 0.35, bounce: 0.15), value: compose.replyingTo != nil)
         .animation(.spring(duration: 0.35, bounce: 0.15), value: compose.editingMessage != nil)
         .fileImporter(
@@ -107,6 +110,9 @@ struct ComposeBar: View {
         .onChange(of: compose.mentionQuery) {
             compose.mentionSelectedIndex = 0
         }
+        .onChange(of: compose.roomMentionQuery) {
+            compose.mentionSelectedIndex = 0
+        }
     }
 
     // MARK: - Compose Content
@@ -132,6 +138,7 @@ struct ComposeBar: View {
 private struct ComposeBarContent: View {
     @Bindable var compose: ComposeViewModel
     @Binding var mentionSuggestionsHeight: CGFloat
+    @Environment(RelayClient.self) private var client
     @State private var textViewHeight: CGFloat = MessageTextScale.baseFontSize * 1.2 + 20
     var onSend: () async -> Void
 
@@ -156,7 +163,9 @@ private struct ComposeBarContent: View {
                 ComposeTextView(
                     text: $compose.text,
                     mentionQuery: $compose.mentionQuery,
+                    roomMentionQuery: $compose.roomMentionQuery,
                     insertMentionHandler: $compose.insertMentionHandler,
+                    insertRoomMentionHandler: $compose.insertRoomMentionHandler,
                     showEmojiPaletteHandler: $compose.showEmojiPaletteHandler,
                     onSubmit: {
                         if compose.hasContent {
@@ -182,6 +191,9 @@ private struct ComposeBarContent: View {
                         compose.mentionSelectedIndex += 1
                     },
                     onMentionConfirm: {
+                        if compose.roomMentionQuery != nil {
+                            return compose.confirmSelectedRoom(from: client.rooms)
+                        }
                         return compose.confirmSelectedMention()
                     },
                     shouldFocus: $compose.shouldFocusTextField
@@ -219,7 +231,18 @@ private struct ComposeBarContent: View {
             .opacity(compose.isDropTargeted ? 1 : 0)
         )
         .overlay(alignment: .topLeading) {
-            if compose.mentionQuery != nil {
+            if compose.roomMentionQuery != nil {
+                RoomMentionSuggestionView(compose: compose, rooms: client.rooms) { room in
+                    compose.selectRoom(room)
+                }
+                .padding(.horizontal, 4)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    mentionSuggestionsHeight = height
+                }
+                .offset(y: -(mentionSuggestionsHeight + 4))
+            } else if compose.mentionQuery != nil {
                 MentionSuggestionView(compose: compose) { member in
                     compose.selectMention(member)
                 }

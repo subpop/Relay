@@ -666,7 +666,23 @@ struct MatrixHTMLParserTests {
         )
         let resolvedAttributes = attrs(resolved, at: 0)
         #expect(resolvedAttributes[.attachment] is PillTextAttachment)
-        #expect(resolvedAttributes[.mentionUserID] as? String == "@alice:matrix.org")
+        #expect(resolvedAttributes[.mentionTargetID] as? String == "@alice:matrix.org")
+    }
+
+    @Test func matrixToRoomLinkBecomesClickableRoomPill() {
+        let url = URL(string: "https://matrix.to/#/!design:matrix.org")!
+        let parsed = NSAttributedString(
+            matrixHTML: #"<p><a href="https://matrix.to/#/!design:matrix.org">Design Team</a></p>"#
+        )!
+        let resolved = MessageTextView.applyColorOverrides(
+            parsed, foreground: .labelColor, linkColor: .linkColor
+        )
+        let resolvedAttributes = attrs(resolved, at: 0)
+        let pill = resolvedAttributes[.attachment] as? PillTextAttachment
+
+        #expect(pill?.userId == "!design:matrix.org")
+        #expect(pill?.prefixSigil == "#")
+        #expect(resolvedAttributes[.link] as? URL == url)
     }
 
     @Test func existingAnchorTagURLNotDuplicated() {

@@ -76,4 +76,39 @@ struct ComposeMentionTests {
 
         #expect(compose.filteredMentionMembers.map(\.id) == [member.id])
     }
+
+    @Test func matchesRoomNameAndKnownAliases() {
+        let compose = ComposeViewModel()
+        let room = RelayRoom(
+            roomId: RoomId(unchecked: "!design:example.org"),
+            displayName: "Design Team",
+            canonicalAlias: "#design:example.org",
+            altAliases: ["#ui:example.org"]
+        )
+
+        compose.roomMentionQuery = "design"
+        #expect(compose.filteredMentionRooms(from: [room]).map(\.id) == [room.id])
+
+        compose.roomMentionQuery = "ui:example"
+        #expect(compose.filteredMentionRooms(from: [room]).map(\.id) == [room.id])
+
+        compose.roomMentionQuery = "design:example"
+        #expect(compose.filteredMentionRooms(from: [room]).map(\.id) == [room.id])
+    }
+
+    @Test func serializesRoomCapsulesAsClickableMatrixToLinks() {
+        let compose = ComposeViewModel()
+        compose.text = "Visit !design:example.org and @alice:example.org"
+        compose.roomMentions = [
+            RoomMention(roomId: "!design:example.org", displayName: "Design Team")
+        ]
+        compose.mentions = [
+            Mention(userId: "@alice:example.org", displayName: "Alice")
+        ]
+
+        #expect(
+            compose.markdownWithMentions()
+                == "Visit [Design Team](https://matrix.to/#/!design:example.org) and [Alice](https://matrix.to/#/@alice:example.org)"
+        )
+    }
 }

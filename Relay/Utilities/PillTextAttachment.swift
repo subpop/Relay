@@ -17,8 +17,8 @@ import AppKit
 // MARK: - Custom Attribute Keys
 
 extension NSAttributedString.Key {
-    /// The Matrix user ID stored on a mention pill attachment character.
-    static let mentionUserID = NSAttributedString.Key("relay.mentionUserID")
+    /// The Matrix user or room identifier stored on a pill attachment character.
+    static let mentionTargetID = NSAttributedString.Key("relay.mentionTargetID")
 
     /// The display name stored on a mention pill attachment character.
     static let mentionDisplayName = NSAttributedString.Key("relay.mentionDisplayName")
@@ -79,7 +79,7 @@ nonisolated final class PillTextAttachmentViewProvider: NSTextAttachmentViewProv
 /// on each display pass, so dynamic colors re-resolve per render.
 nonisolated final class PillTextAttachment: NSTextAttachment, @unchecked Sendable {
 
-    /// The Matrix user ID for this mention (e.g. `@alice:matrix.org`).
+    /// The Matrix user or room ID represented by this capsule.
     let userId: String
 
     /// The display name shown in the pill (e.g. `Alice Smith`).

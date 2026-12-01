@@ -89,6 +89,64 @@ struct MentionSuggestionView: View {
     }
 }
 
+/// A floating suggestion list for joined rooms matching the current `#` query.
+struct RoomMentionSuggestionView: View {
+    @Bindable var compose: ComposeViewModel
+    let rooms: [RelayRoom]
+    let onSelect: (RelayRoom) -> Void
+
+    private let maxVisible = 6
+    private let rowHeight: CGFloat = 40
+    private let contentPadding: CGFloat = 8
+
+    @State private var scrollPosition = ScrollPosition()
+
+    var body: some View {
+        let matches = compose.filteredMentionRooms(from: rooms)
+        if !matches.isEmpty {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(matches.enumerated(), id: \.element.id) { index, room in
+                        RoomMentionRow(
+                            room: room,
+                            isSelected: index == compose.mentionSelectedIndex
+                        ) {
+                            onSelect(room)
+                        }
+                        .id(room.id)
+                        .onHover { hovering in
+                            if hovering {
+                                compose.mentionSelectedIndex = index
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .scrollPosition($scrollPosition)
+            .frame(
+                height: CGFloat(min(matches.count, maxVisible)) * rowHeight + contentPadding
+            )
+            .onChange(of: compose.mentionSelectedIndex) { _, newIndex in
+                let clamped = max(0, min(newIndex, matches.count - 1))
+                if clamped != newIndex { compose.mentionSelectedIndex = clamped }
+                if clamped < matches.count {
+                    withAnimation(.easeOut(duration: 0.1)) {
+                        scrollPosition.scrollTo(id: matches[clamped].id)
+                    }
+                }
+            }
+            .background(.ultraThinMaterial, in: .rect(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.15), radius: 12, y: -4)
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+    }
+}
+
 /// A single row in the mention suggestion list.
 private struct MentionRow: View {
     let member: RoomMemberDetails
@@ -136,6 +194,48 @@ private struct MentionRow: View {
                             in: .capsule
                         )
                 }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(MentionRowButtonStyle(isSelected: isSelected))
+    }
+}
+
+/// A single room row in the room-link suggestion list.
+private struct RoomMentionRow: View {
+    let room: RelayRoom
+    let isSelected: Bool
+    var onSelect: () -> Void
+
+    private var subtitle: String {
+        room.canonicalAlias ?? room.altAliases.first ?? room.roomId.value
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                AvatarView(
+                    name: room.displayName,
+                    mxcURL: room.avatarURL?.value,
+                    size: 24,
+                    colorID: room.id
+                )
+
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(room.displayName)
+                        .font(.callout)
+                        .bold()
+                        .lineLimit(1)
+
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)

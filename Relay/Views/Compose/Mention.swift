@@ -25,3 +25,13 @@ struct Mention: Identifiable, Equatable {
     let userId: String
     let displayName: String
 }
+
+/// A resolved room link tracked in the compose bar.
+///
+/// The room ID is the plain-text placeholder for its capsule and becomes the
+/// target of a Matrix.to link when the message is sent.
+struct RoomMention: Identifiable, Equatable {
+    let id = UUID()
+    let roomId: String
+    let displayName: String
+}

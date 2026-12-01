@@ -128,7 +128,7 @@ extension MessageTextView {
             // Preserve the .link attribute so click-to-navigate still works.
             attachmentString.addAttributes([
                 .link: mention.url,
-                .mentionUserID: mention.uri.identifier,
+                .mentionTargetID: mention.uri.identifier,
                 .mentionDisplayName: mention.displayName,
             ], range: NSRange(location: 0, length: attachmentString.length))
             result.replaceCharacters(in: mention.range, with: attachmentString)

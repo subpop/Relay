@@ -30,9 +30,12 @@ import SwiftUI
 struct ComposeTextView: NSViewRepresentable {
     @Binding var text: String
     @Binding var mentionQuery: String?
+    @Binding var roomMentionQuery: String?
     /// Set by the representable on creation; the owner can call this closure
     /// to insert a mention pill at the current `@query` position.
     @Binding var insertMentionHandler: ((_ userId: String, _ displayName: String) -> Void)?
+    /// Set by the representable to insert a room capsule at the current `#query` position.
+    @Binding var insertRoomMentionHandler: ((_ roomId: String, _ displayName: String) -> Void)?
     /// Set by the representable alongside ``insertMentionHandler``; the owner
     /// can call this closure to open the system emoji picker for the field.
     @Binding var showEmojiPaletteHandler: (() -> Void)?
@@ -91,6 +94,9 @@ struct ComposeTextView: NSViewRepresentable {
         self.insertMentionHandler = { [weak coordinator] userId, displayName in
             coordinator?.insertMention(userId: userId, displayName: displayName)
         }
+        self.insertRoomMentionHandler = { [weak coordinator] roomId, displayName in
+            coordinator?.insertRoomMention(roomId: roomId, displayName: displayName)
+        }
         self.showEmojiPaletteHandler = { [weak coordinator] in
             coordinator?.showEmojiPalette()
         }
@@ -134,6 +140,9 @@ struct ComposeTextView: NSViewRepresentable {
         let coordinator = context.coordinator
         self.insertMentionHandler = { [weak coordinator] userId, displayName in
             coordinator?.insertMention(userId: userId, displayName: displayName)
+        }
+        self.insertRoomMentionHandler = { [weak coordinator] roomId, displayName in
+            coordinator?.insertRoomMention(roomId: roomId, displayName: displayName)
         }
         self.showEmojiPaletteHandler = { [weak coordinator] in
             coordinator?.showEmojiPalette()
@@ -240,7 +249,8 @@ struct ComposeTextView: NSViewRepresentable {
                     range,
                     PillTextAttachment(
                         userId: old.userId, displayName: old.displayName,
-                        font: MessageTextScale.baseFont
+                        font: MessageTextScale.baseFont, style: old.style,
+                        prefixSigil: old.prefixSigil
                     )
                 ))
             }
@@ -380,7 +390,7 @@ struct ComposeTextView: NSViewRepresentable {
                     textView.insertNewlineIgnoringFieldEditor(nil)
                     return true
                 }
-                if parent.mentionQuery != nil {
+                if parent.mentionQuery != nil || parent.roomMentionQuery != nil {
                     // Return with mention popup → confirm selection.
                     // If there are no suggestions the confirm is a no-op;
                     // fall through to send instead of swallowing the key.
@@ -395,8 +405,9 @@ struct ComposeTextView: NSViewRepresentable {
 
             // Escape → dismiss mention popup, or cancel reply/edit
             if event.keyCode == 53 {
-                if parent.mentionQuery != nil {
+                if parent.mentionQuery != nil || parent.roomMentionQuery != nil {
                     parent.mentionQuery = nil
+                    parent.roomMentionQuery = nil
                     return true
                 }
                 if let onCancel = parent.onCancel {
@@ -407,7 +418,7 @@ struct ComposeTextView: NSViewRepresentable {
             }
 
             // Arrow keys for mention navigation
-            if parent.mentionQuery != nil {
+            if parent.mentionQuery != nil || parent.roomMentionQuery != nil {
                 if event.keyCode == 126 { // Up arrow
                     parent.onMentionNavigateUp?()
                     return true
@@ -422,7 +433,7 @@ struct ComposeTextView: NSViewRepresentable {
         }
 
         func composeTextViewShouldConfirmOnTab(_ textView: ComposeInputTextView) -> Bool {
-            if parent.mentionQuery != nil {
+            if parent.mentionQuery != nil || parent.roomMentionQuery != nil {
                 _ = parent.onMentionConfirm?()
                 return true
             }
@@ -431,57 +442,67 @@ struct ComposeTextView: NSViewRepresentable {
 
         // MARK: - Mention Query Detection
 
-        /// Walks backward from the cursor looking for `@` preceded by whitespace
-        /// or start-of-string, then sets `mentionQuery` to the text between `@` and cursor.
+        /// Walks backward from the cursor looking for `@` or `#` preceded by
+        /// whitespace or start-of-string, then updates the corresponding query.
         private func detectMentionQuery(in storage: NSTextStorage, cursorPosition: Int) {
             guard cursorPosition > 0 else {
                 parent.mentionQuery = nil
+                parent.roomMentionQuery = nil
                 return
             }
 
             let string = storage.string as NSString
 
-            // Walk backward from cursor to find '@'
+            // Walk backward from the cursor to find an autocomplete sigil.
             var i = cursorPosition - 1
             while i >= 0 {
                 let char = string.character(at: i)
                 guard let scalar = Unicode.Scalar(char) else { i -= 1; continue }
 
-                // If we hit whitespace or newline before finding '@', no mention
+                // If we hit whitespace or newline before finding a sigil, stop.
                 if CharacterSet.whitespacesAndNewlines.contains(scalar) {
                     parent.mentionQuery = nil
+                    parent.roomMentionQuery = nil
                     return
                 }
 
-                if scalar == Unicode.Scalar("@") {
-                    // '@' must be at start or preceded by whitespace
+                if scalar == Unicode.Scalar("@") || scalar == Unicode.Scalar("#") {
+                    // The sigil must be at start or preceded by whitespace.
                     let precededBySpace = i == 0 || {
                         guard let prev = Unicode.Scalar(string.character(at: i - 1)) else { return false }
                         return CharacterSet.whitespacesAndNewlines.contains(prev)
                     }()
-                    if precededBySpace {
-                        // Check the '@' isn't inside a pill attachment
-                        var insidePill = false
-                        storage.enumerateAttribute(
-                            .attachment,
-                            in: NSRange(location: i, length: 1)
-                        ) { value, _, _ in
-                            if value is PillTextAttachment { insidePill = true }
-                        }
-                        if insidePill {
-                            parent.mentionQuery = nil
-                            return
-                        }
-
-                        let queryStart = i + 1
-                        let query = string.substring(
-                            with: NSRange(location: queryStart, length: cursorPosition - queryStart)
-                        )
-                        parent.mentionQuery = query
+                    guard precededBySpace else {
+                        parent.mentionQuery = nil
+                        parent.roomMentionQuery = nil
                         return
                     }
-                    // '@' not preceded by whitespace — not a mention trigger
-                    parent.mentionQuery = nil
+
+                    // Ignore sigils inside an existing capsule.
+                    var insidePill = false
+                    storage.enumerateAttribute(
+                        .attachment,
+                        in: NSRange(location: i, length: 1)
+                    ) { value, _, _ in
+                        if value is PillTextAttachment { insidePill = true }
+                    }
+                    guard !insidePill else {
+                        parent.mentionQuery = nil
+                        parent.roomMentionQuery = nil
+                        return
+                    }
+
+                    let queryStart = i + 1
+                    let query = string.substring(
+                        with: NSRange(location: queryStart, length: cursorPosition - queryStart)
+                    )
+                    if scalar == Unicode.Scalar("@") {
+                        parent.mentionQuery = query
+                        parent.roomMentionQuery = nil
+                    } else {
+                        parent.roomMentionQuery = query
+                        parent.mentionQuery = nil
+                    }
                     return
                 }
 
@@ -489,6 +510,7 @@ struct ComposeTextView: NSViewRepresentable {
             }
 
             parent.mentionQuery = nil
+            parent.roomMentionQuery = nil
         }
 
         // MARK: - Mention Insertion
@@ -496,7 +518,7 @@ struct ComposeTextView: NSViewRepresentable {
         /// Inserts a mention pill at the current `@query` position.
         ///
         /// Replaces the `@query` text with a ``PillTextAttachment`` character
-        /// that renders as an inline pill. Adds `.mentionUserID` and
+        /// that renders as an inline pill. Adds `.mentionTargetID` and
         /// `.mentionDisplayName` attributes for later extraction.
         /// Opens the system emoji picker, which inserts into the first
         /// responder of the key window.
@@ -526,23 +548,42 @@ struct ComposeTextView: NSViewRepresentable {
         }
 
         func insertMention(userId: String, displayName: String) {
+            insertPill(
+                identifier: userId, displayName: displayName,
+                trigger: "@", prefixSigil: "@"
+            )
+        }
+
+        func insertRoomMention(roomId: String, displayName: String) {
+            insertPill(
+                identifier: roomId, displayName: displayName,
+                trigger: "#", prefixSigil: "#"
+            )
+        }
+
+        private func insertPill(
+            identifier: String,
+            displayName: String,
+            trigger: Character,
+            prefixSigil: Character
+        ) {
             guard let textView, let storage = textView.textStorage else { return }
             let nsString = storage.string as NSString
             let cursorPosition = textView.selectedRange().location
 
-            // Find the '@' that started this query by walking backward from cursor.
-            var atIndex: Int?
+            // Find the sigil that started this query by walking backward from the cursor.
+            var triggerIndex: Int?
             var i = cursorPosition - 1
             while i >= 0 {
                 let char = nsString.character(at: i)
                 guard let scalar = Unicode.Scalar(char) else { i -= 1; continue }
-                if scalar == Unicode.Scalar("@") {
+                if String(scalar) == String(trigger) {
                     let precededBySpace = i == 0 || {
                         guard let prev = Unicode.Scalar(nsString.character(at: i - 1)) else { return false }
                         return CharacterSet.whitespacesAndNewlines.contains(prev)
                     }()
                     if precededBySpace {
-                        atIndex = i
+                        triggerIndex = i
                     }
                     break
                 }
@@ -552,15 +593,18 @@ struct ComposeTextView: NSViewRepresentable {
                 i -= 1
             }
 
-            guard let atIndex else { return }
-            let replaceRange = NSRange(location: atIndex, length: cursorPosition - atIndex)
+            guard let triggerIndex else { return }
+            let replaceRange = NSRange(location: triggerIndex, length: cursorPosition - triggerIndex)
 
             let font = textView.font ?? .systemFont(ofSize: NSFont.systemFontSize)
-            let attachment = PillTextAttachment(userId: userId, displayName: displayName, font: font)
+            let attachment = PillTextAttachment(
+                userId: identifier, displayName: displayName, font: font,
+                style: .compose, prefixSigil: prefixSigil
+            )
 
             let attachmentString = NSMutableAttributedString(attachment: attachment)
             attachmentString.addAttributes([
-                .mentionUserID: userId,
+                .mentionTargetID: identifier,
                 .mentionDisplayName: displayName,
                 .font: font,
                 .foregroundColor: NSColor.textColor,
@@ -580,7 +624,7 @@ struct ComposeTextView: NSViewRepresentable {
             storage.replaceCharacters(in: replaceRange, with: replacement)
             storage.endEditing()
 
-            let newCursor = atIndex + replacement.length
+            let newCursor = triggerIndex + replacement.length
             textView.setSelectedRange(NSRange(location: newCursor, length: 0))
 
             textDidChange(Notification(name: NSText.didChangeNotification, object: textView))
