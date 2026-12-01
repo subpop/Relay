@@ -83,14 +83,14 @@ struct CallAvailabilityTests {
 @Suite @MainActor
 struct CallButtonStateTests {
     nonisolated static let cases: [(RTCCallAvailability?, CallButtonState.Action)] = [
-        (nil, .unavailable),
+        (nil, .checking),
         (.available, .start),
         (.slotClosed(canOpen: true), .enableThenStart),
-        (.slotClosed(canOpen: false), .unavailable),
+        (.slotClosed(canOpen: false), .explain),
         (.slotMisconfigured(canFix: true), .enableThenStart),
-        (.slotMisconfigured(canFix: false), .unavailable),
-        (.notPermitted, .unavailable),
-        (.serverUnsupported, .unavailable),
+        (.slotMisconfigured(canFix: false), .explain),
+        (.notPermitted, .explain),
+        (.serverUnsupported, .explain),
     ]
 
     @Test(arguments: cases)
@@ -99,7 +99,10 @@ struct CallButtonStateTests {
     ) {
         let state = CallButtonState(availability)
         #expect(state.action == action)
-        #expect(state.isEnabled == (action != .unavailable))
+        // Only the brief availability check disables the button; an
+        // unavailable call stays clickable so it can explain itself.
+        #expect(state.isEnabled == (action != .checking))
+        #expect((state.explanation != nil) == (action == .explain))
         #expect(!state.help.isEmpty)
     }
 
@@ -108,8 +111,18 @@ struct CallButtonStateTests {
             .slotClosed(canOpen: false), .slotMisconfigured(canFix: false),
             .notPermitted, .serverUnsupported,
         ]
-        let help = Set(reasons.map { CallButtonState($0).help })
-        #expect(help.count == reasons.count)
+        let states = reasons.map { CallButtonState($0) }
+        #expect(Set(states.map(\.help)).count == reasons.count)
+        #expect(Set(states.compactMap(\.explanation?.message)).count == reasons.count)
+    }
+
+    @Test func unsupportedServerIsNamedWhenKnown() {
+        let named = CallButtonState(.serverUnsupported, serverName: "example.org")
+        #expect(named.help.contains("example.org"))
+        #expect(named.explanation?.message.contains("example.org") == true)
+        let unnamed = CallButtonState(.serverUnsupported)
+        #expect(unnamed.explanation?.message.isEmpty == false)
+        #expect(unnamed.explanation?.title == named.explanation?.title)
     }
 }
 

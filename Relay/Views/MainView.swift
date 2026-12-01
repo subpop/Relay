@@ -44,6 +44,9 @@ struct MainView: View {
     @State private var callJoinChoice = CallJoinChoice(memberIntents: [])
     /// The media to join with once the user confirms enabling calls.
     @State private var pendingCallIntent: CallApplication.Intent?
+    /// Whether the Call button's explanation of why calls are unavailable
+    /// is showing.
+    @State private var isShowingCallExplanation = false
     @State private var inspectorProfile: UserProfile?
     @State private var inspectorTab: InspectorTab?
     @State private var inspectorSelectedTab: InspectorTab = .general
@@ -640,22 +643,38 @@ struct MainView: View {
             }
             .visibilityPriority(.high)
             ToolbarItem(placement: .primaryAction) {
-                let callButton = CallButtonState(callAvailability)
+                let callButton = CallButtonState(callAvailability, serverName: homeserverName)
                 let choice = callJoinChoice
-                // MSC4196 consent: the button says whether the camera will
-                // be on; the menu offers the other choice.
-                Menu {
-                    ForEach([CallApplication.Intent.video, .audio], id: \.self) { intent in
-                        Button(choice.title(for: intent), systemImage: CallJoinChoice.systemImage(for: intent)) {
-                            requestCall(in: room, intent: intent, action: callButton.action)
+                Group {
+                    if let explanation = callButton.explanation {
+                        // Calls can't be made here: clicking explains why
+                        // instead of offering media choices.
+                        Button(
+                            choice.title(for: choice.defaultIntent),
+                            systemImage: CallJoinChoice.systemImage(for: choice.defaultIntent)
+                        ) {
+                            isShowingCallExplanation = true
+                        }
+                        .popover(isPresented: $isShowingCallExplanation, arrowEdge: .bottom) {
+                            CallUnavailableView(explanation: explanation)
+                        }
+                    } else {
+                        // MSC4196 consent: the button says whether the camera
+                        // will be on; the menu offers the other choice.
+                        Menu {
+                            ForEach([CallApplication.Intent.video, .audio], id: \.self) { intent in
+                                Button(choice.title(for: intent), systemImage: CallJoinChoice.systemImage(for: intent)) {
+                                    requestCall(in: room, intent: intent, action: callButton.action)
+                                }
+                            }
+                        } label: {
+                            Label(
+                                choice.title(for: choice.defaultIntent),
+                                systemImage: CallJoinChoice.systemImage(for: choice.defaultIntent))
+                        } primaryAction: {
+                            requestCall(in: room, intent: choice.defaultIntent, action: callButton.action)
                         }
                     }
-                } label: {
-                    Label(
-                        choice.title(for: choice.defaultIntent),
-                        systemImage: CallJoinChoice.systemImage(for: choice.defaultIntent))
-                } primaryAction: {
-                    requestCall(in: room, intent: choice.defaultIntent, action: callButton.action)
                 }
                 .help(callButton.action == .start ? choice.title(for: choice.defaultIntent) : callButton.help)
                 .disabled(!callButton.isEnabled
@@ -694,8 +713,14 @@ struct MainView: View {
         switch action {
         case .start: startCall(in: room, intent: intent)
         case .enableThenStart: pendingCallIntent = intent
-        case .unavailable: break
+        case .explain: isShowingCallExplanation = true
+        case .checking: break
         }
+    }
+
+    /// The signed-in user's homeserver, named when it can't make calls.
+    private var homeserverName: String? {
+        client.userId().flatMap { UserId(unchecked: $0).serverName }
     }
 
     private func startCall(in room: RelayRoom, intent: CallApplication.Intent) {
