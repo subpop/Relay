@@ -346,7 +346,7 @@ private struct JoinedRoomListRow: View {
     var body: some View {
         RoomListRow(room: room)
             .swipeActions(edge: .leading) {
-                Button("Mark as Read", systemImage: "envelope.open", action: onMarkAsRead)
+                Button("Read", systemImage: "envelope.open", action: onMarkAsRead)
                     .tint(.blue)
             }
             .swipeActions(edge: .trailing) {
