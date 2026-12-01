@@ -455,7 +455,7 @@ private struct MatrixHTMLParser { // swiftlint:disable:this type_body_length
 
     /// Allowed URL schemes for `<a href>` links (per spec).
     private static let allowedLinkSchemes: Set<String> = [
-        "https", "http", "ftp", "mailto", "magnet"
+        "https", "http", "ftp", "mailto", "magnet", "matrix"
     ]
 
     // MARK: - Render State

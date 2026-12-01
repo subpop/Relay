@@ -655,6 +655,20 @@ struct MatrixHTMLParserTests {
         #expect(bareLink?.absoluteString == "https://www.getfedora.com")
     }
 
+    @Test func matrixSchemeMentionLinkBecomesPill() {
+        let html = #"<p><a href="matrix:u/alice:matrix.org">@Alice</a></p>"#
+        let parsed = NSAttributedString(matrixHTML: html)!
+        let link = attrs(parsed, at: 0)[.link] as? URL
+        #expect(link?.absoluteString == "matrix:u/alice:matrix.org")
+
+        let resolved = MessageTextView.applyColorOverrides(
+            parsed, foreground: .labelColor, linkColor: .linkColor
+        )
+        let resolvedAttributes = attrs(resolved, at: 0)
+        #expect(resolvedAttributes[.attachment] is PillTextAttachment)
+        #expect(resolvedAttributes[.mentionUserID] as? String == "@alice:matrix.org")
+    }
+
     @Test func existingAnchorTagURLNotDuplicated() {
         // A URL already wrapped in <a> should not get a duplicate .link attribute.
         let html = """
