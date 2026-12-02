@@ -91,6 +91,7 @@ struct RelayApp: App {
         }
         .defaultSize(width: 820, height: 560)
         .windowResizability(.contentMinSize)
+        .commandsRemoved()
 
         Window("Activity", id: "activity") {
             ActivityView()
