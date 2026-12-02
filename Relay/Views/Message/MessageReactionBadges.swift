@@ -166,8 +166,7 @@ struct MessageReactionBadges: View {
         Button(action: { isExpanded.toggle() }) {
             HStack(spacing: 2) {
                 ForEach(reactions.prefix(3)) { reaction in
-                    Text(reaction.key)
-                        .font(.system(size: 12))
+                    ReactionKeyView(key: reaction.key, pointSize: 12)
                 }
                 if reactions.count > 3 {
                     Text("+\(reactions.count - 3)")
@@ -199,6 +198,10 @@ private struct ReactionBadge: View {
     @State private var isHovering = false
 
     private static let size: CGFloat = 22
+    private var isCustomMXCReaction: Bool { reaction.key.hasPrefix("mxc://") }
+    private var canToggleReaction: Bool {
+        canToggle && (!isCustomMXCReaction || reaction.highlightedByCurrentUser)
+    }
 
     private var fillColor: Color {
         if coloredBubbles, let firstSender = reaction.senderIDs.first {
@@ -210,12 +213,13 @@ private struct ReactionBadge: View {
     var body: some View {
         HStack(spacing: 4) {
             Button(action: onToggle) {
-                Text(reaction.key)
-                    .font(.system(size: 13))
+                ReactionKeyView(key: reaction.key, pointSize: 13)
             }
             .buttonStyle(.plain)
-            .disabled(!canToggle)
+            .disabled(!canToggleReaction)
             .opacity(canToggle ? 1 : 0.55)
+            .accessibilityHint(isCustomMXCReaction && !reaction.highlightedByCurrentUser
+                ? "Custom reactions can't be added in Relay." : "")
             Text("\(reaction.count)")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(reaction.highlightedByCurrentUser ? .white : .secondary)
@@ -238,6 +242,49 @@ private struct ReactionBadge: View {
                 // to dismiss the popover. We still close it ourselves via
                 // the onHover-driven `isHovering` binding above.
                 .interactiveDismissDisabled()
+        }
+    }
+}
+
+/// Displays ordinary reaction keys as text and custom MXC keys as images.
+private struct ReactionKeyView: View {
+    let key: String
+    let pointSize: CGFloat
+
+    @Environment(\.emoticonImageLoader) private var imageLoader
+    @State private var image: NSImage?
+
+    private var isCustomMXCReaction: Bool { key.hasPrefix("mxc://") }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: pointSize, height: pointSize)
+            } else if isCustomMXCReaction {
+                Image(systemName: "photo")
+                    .foregroundStyle(.secondary)
+                    .frame(width: pointSize, height: pointSize)
+            } else {
+                Text(key)
+                    .font(.system(size: pointSize))
+            }
+        }
+        .accessibilityLabel(isCustomMXCReaction ? "Custom reaction" : key)
+        .task(id: key) {
+            image = nil
+            guard isCustomMXCReaction else { return }
+            if let cached = EmoticonImageCache.image(for: key) {
+                image = cached
+                return
+            }
+            guard let load = imageLoader.load, let loaded = await load(key),
+                  !Task.isCancelled
+            else { return }
+            image = loaded
+            EmoticonImageCache.store(loaded, for: key)
         }
     }
 }
