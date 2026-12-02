@@ -65,17 +65,32 @@ struct SpaceDetailView: View {
                 }
             }
 
-            if !hasLoaded {
-                Section {
+            Section {
+                if let viewModel, viewModel.canManageChildren {
+                    HStack {
+                        Spacer()
+
+                        Menu {
+                            Button("Add Room", systemImage: "plus") {
+                                showAddRoomSheet = true
+                            }
+                            Button("Create Sub-Space\u{2026}", systemImage: "square.stack.3d.up") {
+                                showCreateSubSpaceSheet = true
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+                    }
+                }
+
+                if !hasLoaded {
                     HStack {
                         Spacer()
                         ProgressView("Loading rooms\u{2026}")
                         Spacer()
                     }
                     .padding(.vertical)
-                }
-            } else if let viewModel, viewModel.directChildren.isEmpty {
-                Section {
+                } else if let viewModel, viewModel.directChildren.isEmpty {
                     if let loadError = viewModel.loadError {
                         ContentUnavailableView {
                             Label("Couldn't Load Space", systemImage: "exclamationmark.triangle")
@@ -93,20 +108,10 @@ struct SpaceDetailView: View {
                             Label("No Rooms", systemImage: "square.stack.3d.up.slash")
                         } description: {
                             Text("This space doesn\u{2019}t have any rooms yet.")
-                        } actions: {
-                            if viewModel.canManageChildren {
-                                Button("Add Room\u{2026}", systemImage: "plus") {
-                                    showAddRoomSheet = true
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(.accentColor)
-                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
                     }
-                }
-            } else if let viewModel {
-                Section {
+                } else if let viewModel {
                     ForEach(viewModel.directChildren) { child in
                         SpaceChildRow(
                             child: child,
@@ -115,6 +120,13 @@ struct SpaceDetailView: View {
                             onTap: { handleChildTap(child) }
                         )
                         .contextMenu {
+                            if viewModel.canManageChildren {
+                                Button("Remove from Space", systemImage: "minus.circle", role: .destructive) {
+                                    childToRemove = child
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
                             if viewModel.canManageChildren {
                                 Button("Remove from Space", systemImage: "minus.circle", role: .destructive) {
                                     childToRemove = child
@@ -139,30 +151,8 @@ struct SpaceDetailView: View {
                             Task { await viewModel.loadMore() }
                         }
                     }
-                } header: {
-                    HStack {
-                        Text("Rooms")
-
-                        Spacer()
-
-                        if viewModel.canManageChildren {
-                            Menu {
-                                Button("Add Existing Room\u{2026}", systemImage: "plus.square.on.square") {
-                                    showAddRoomSheet = true
-                                }
-                                Button("Create Sub-Space\u{2026}", systemImage: "square.stack.3d.up") {
-                                    showCreateSubSpaceSheet = true
-                                }
-                            } label: {
-                                Label("Add\u{2026}", systemImage: "plus")
-                            }
-                            .textCase(nil)
-                            .font(.subheadline)
-                        }
-                    }
                 }
             }
-
         }
         .formStyle(.grouped)
         .task(id: currentSpaceId) {
@@ -193,6 +183,10 @@ struct SpaceDetailView: View {
             AddRoomToSpaceSheet(
                 spaceId: currentSpaceId,
                 spaceName: viewModel?.spaceName ?? currentDisplayName,
+                onAdded: {
+                    guard let viewModel else { return }
+                    Task { await viewModel.load() }
+                },
                 existingChildIds: Set(viewModel?.directChildren.map(\.roomId.value) ?? [])
             )
         }
@@ -432,9 +426,12 @@ struct SpaceDetailView: View {
     }
 
     private func removeChild(_ child: SpaceChild) {
+        guard let viewModel else { return }
+        let spaceId = currentSpaceId
         Task {
             do {
-                try await client.removeChildFromSpace(childId: child.roomId.value, spaceId: currentSpaceId)
+                try await client.removeChildFromSpace(childId: child.roomId.value, spaceId: spaceId)
+                await viewModel.load()
             } catch {
                 errorReporter.report(.roomLeaveFailed(error.localizedDescription))
             }
