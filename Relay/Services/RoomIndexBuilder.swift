@@ -56,7 +56,7 @@ actor RoomIndexBuilder {
         var invited: [RelayRoom] = []
         joined.reserveCapacity(rooms.count)
         for row in rooms {
-            let room = RelayClient.relayRoom(
+            let room = Self.relayRoom(
                 row: row,
                 members: membersByRoom[row.roomId] ?? [],
                 parentSpaceIds: Set(SDRoomEdge.parents(of: row.roomId, in: allEdges).map {
@@ -75,6 +75,64 @@ actor RoomIndexBuilder {
             "rebuildRoomIndex", state,
             "rooms \(rooms.count), members \(allMembers.count), edges \(allEdges.count)")
         return (joined, invited, spaceChildren)
+    }
+
+    /// Map one stored room and its related members to a presentation snapshot.
+    static nonisolated func relayRoom(
+        row: SDRoom,
+        members: [SDRoomMember],
+        parentSpaceIds: Set<RoomId> = [],
+        newestEventId: String? = nil,
+        newestMessage: MessageEvent? = nil,
+        localUser: UserId? = nil
+    ) -> RelayRoom {
+        var room = RelayRoom(
+            roomId: RoomId(unchecked: row.roomId),
+            displayName: row.roomId,
+            membership: Membership(rawValue: row.membership) ?? .join,
+            unreadCount: row.effectiveUnread,
+            highlightCount: row.highlight,
+            effectiveUnread: row.effectiveUnread,
+            localUserId: localUser)
+        room.name = row.name
+        room.topic = row.topic
+        room.avatarURL = row.avatarURL.flatMap { try? MXCURI($0) }
+        room.canonicalAlias = row.canonicalAlias
+        room.roomVersion = row.roomVersion
+        room.firstUnreadEventId = row.firstUnreadEventId.map { EventId(unchecked: $0) }
+        room.prevBatch = row.prevBatch.map { BatchToken($0) }
+        room.fullyReadEventId = row.fullyRead.map { EventId(unchecked: $0) }
+        room.isSpace = row.isSpace
+        room.isFavourite = row.isFavourite
+        room.isEncrypted = row.isEncrypted
+        room.isDirect = row.isDirect
+        room.successorRoomId = row.successorRoomId
+        room.inviterId = row.inviterId.map { UserId(unchecked: $0) }
+        room.parentSpaceIds = parentSpaceIds
+        room.memberDetails = Dictionary(
+            uniqueKeysWithValues: members.map {
+                (UserId(unchecked: $0.userId), MemberContent(
+                    membership: Membership(rawValue: $0.membership) ?? .join,
+                    displayname: $0.displayname,
+                    avatarUrl: $0.avatarUrl,
+                    reason: $0.reason,
+                    isDirect: $0.isDirect))
+            })
+        room.memberCount = members.count
+        room.displayName = MatrixStoreReader.displayName(
+            room: row, members: members, localUser: localUser?.value)
+        let decoder = JSONDecoder()
+        if let data = row.pinnedEventIds,
+           let ids = try? decoder.decode([String].self, from: data) {
+            room.pinnedEventIds = ids
+        }
+        if let data = row.altAliases,
+           let aliases = try? decoder.decode([String].self, from: data) {
+            room.altAliases = aliases
+        }
+        room.newestEventId = newestEventId
+        room.latestMessage = newestMessage
+        return room
     }
 
     /// Member details for compose and the inspector, built from the store

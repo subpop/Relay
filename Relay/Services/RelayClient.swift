@@ -13,13 +13,11 @@
 // limitations under the License.
 
 import AppKit
-import CryptoKit
 import Foundation
 import MatrixKit
 import MatrixKitCrypto
 import MatrixKitSwiftData
 import MatrixRTC
-import Network
 import Observation
 import OSLog
 import RelayShared
@@ -236,25 +234,6 @@ final class RelayClient {
         case waitingForKeyShare
     }
 
-    /// Persisted session blob.
-    private struct StoredSession: Codable {
-        var homeserver: String
-        var userId: String
-        var deviceId: String
-        var accessToken: String
-        var refreshToken: String?
-        var oidcClientId: String?
-        var oidcTokenEndpoint: String?
-        /// Absolute access-token expiry, so the first post-restore
-        /// refresh schedules from the token's real remaining lifetime
-        /// instead of the default cadence. Absent in blobs persisted
-        /// before this field existed.
-        var expiresAt: Date?
-    }
-
-    private static let sessionService = "session"
-    private static let sessionAccount = "matrix-session"
-
     /// UserDefaults key for the Labs sliding-sync experiment.
     static let slidingSyncLabsKey = "labs.slidingSync"
 
@@ -346,7 +325,7 @@ final class RelayClient {
     }
 
     /// Which loop the live sync is running on.
-    var isUsingSlidingSync: Bool { usingSlidingSync }
+    private(set) var isUsingSlidingSync = false
 
     /// Sliding-sync support as the server advertised it. Nil when the
     /// versions fetch never succeeded (e.g. offline at startup).
@@ -369,17 +348,11 @@ final class RelayClient {
     }
 
     private var client: MatrixClient?
-    /// Normalized store container for the active session. Owned here
-    /// (not by MatrixKit): the writer persists sync deltas into it and
-    /// every read below opens short-lived contexts against it.
-    private var storeContainer: ModelContainer?
-    /// Incremental write path for sync deltas (also a marker healer and
-    /// ciphertext store for the SDK).
-    var storeWriter: MatrixStoreWriter?
-    /// Fetch-based reads over the normalized store.
-    var storeReader: MatrixStoreReader?
-    /// Timeline reads run separately from room-list snapshot rebuilds.
-    private var timelinePayloadReader: TimelinePayloadReader?
+    @ObservationIgnored private var verificationService: RelayVerificationService?
+    @ObservationIgnored private let roomStore = RelayRoomStore()
+    @ObservationIgnored private var roomOperations: RelayRoomOperations?
+    var storeWriter: MatrixStoreWriter? { roomStore.writer }
+    var storeReader: MatrixStoreReader? { roomStore.reader }
     /// Rooms whose stored image packs were reconciled with server state this session.
     @ObservationIgnored private var imagePackRefreshedRooms: Set<RoomId> = []
     /// Store-backed room snapshots driving the room list and cached
@@ -401,21 +374,10 @@ final class RelayClient {
     @ObservationIgnored private var pendingJoinedRoomHistoryBackfills: Set<String> = []
     /// In-flight one-page history fetches, keyed by room ID.
     @ObservationIgnored private var joinedRoomHistoryBackfillTasks: [String: Task<Void, Never>] = [:]
-    /// Background builder for the cached room snapshots. Recreated per
-    /// session in `openStore(for:)`.
-    private var roomIndex: RoomIndexBuilder?
-    /// Store-backed room sends (echoes, encryption dispatch, reactions,
-    /// edits, redacts, pins, markers). Recreated per session in
-    /// `openStore(for:)`; nil when logged out.
-    var messageSender: MessageSender?
+    var messageSender: MessageSender? { roomStore.messageSender }
     /// Typing state folded from sync ephemeral. Fed by the delta
     /// monitor; revision bumps wake timelines without re-rendering.
     private let typingTracker = TypingTracker()
-    /// Coalesced rebuild driver: at most one background rebuild runs at
-    /// a time; requests landing mid-rebuild run once more afterwards.
-    private var roomRebuildTask: Task<Void, Never>?
-    /// Set when a rebuild was requested while one is in flight.
-    private var roomRebuildRequested = false
     /// Per-room revision counters, bumped for every room touched by a
     /// sync delta. Timelines observe their room's entry to refresh.
     var roomRevisions: [String: UInt64] = [:]
@@ -428,9 +390,8 @@ final class RelayClient {
     /// default live keychain is shared with the running app, and a
     /// test calling `logout()` would otherwise wipe the real session.
     private let keychain: any KeyStore
-    private var sessionPersistenceGeneration = UUID()
-    /// Tail of the serialized keychain saves (see `persistSession`).
-    private var lastPersist: Task<Void, any Error>?
+    @ObservationIgnored private let sessionPersistence: RelaySessionPersistence
+    @ObservationIgnored private let sessionAuthentication: RelaySessionAuthentication
     /// True when the newest session persist failed and still owes the
     /// keychain a write (see `schedulePersistRetry`).
     private var isSessionPersistPending = false
@@ -438,17 +399,7 @@ final class RelayClient {
     /// not cancelled by `stopTasks()`: a pending persist must survive
     /// session-task teardowns and self-terminates once it resolves.
     private var persistRetryTask: Task<Void, Never>?
-    private var syncTask: Task<Void, Never>?
-    /// Watchdog for silent sync-loop death (see `startSyncWatchLoop`).
-    private var syncWatchTask: Task<Void, Never>?
-    /// True while a stop/restart we initiated is in flight, so the sync
-    /// liveness watcher doesn't mistake our own teardown for a dead session.
-    private var syncStopRequested = false
-    /// Which loop `startSyncLoop` started last (sliding vs. classic),
-    /// so preference changes can restart only on a real mode switch.
-    private var usingSlidingSync = false
-    private var verificationTask: Task<Void, Never>?
-    private var secretsTask: Task<Void, Never>?
+    @ObservationIgnored private let syncController = RelaySyncController()
     private var notificationTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     /// Watches the room list for the share-extension room cache.
@@ -457,13 +408,8 @@ final class RelayClient {
     private var shareCacheDebounceTask: Task<Void, Never>?
     /// Runs the rolling message-retention trim on a daily cadence.
     private var retentionTask: Task<Void, Never>?
-    /// Live `notificationEvents()` subscribers.
-    private var notificationContinuations: [AsyncStream<RoomMessageNotification>.Continuation] = []
-    /// Newest notified event timestamp (ms) per room ID. Dedupes sync
-    /// replays (e.g. limited-timeline gaps after reconnects).
-    private var notifiedEventIds: Set<String> = []
+    @ObservationIgnored private let notificationDelivery = RelayNotificationDelivery()
     private var openRoomSubscriptions: Set<RoomId> = []
-    private var lastNotifiedEventTimestamp: [String: Int] = [:]
     /// Pending invites already logged. The server repeats invites in every
     /// sync until resolved; without this each would log once per sync.
     private var loggedInviteRoomIds: Set<String> = []
@@ -472,23 +418,8 @@ final class RelayClient {
     /// Last full `/members` refresh per room, throttling mention-list
     /// refetches so timeline event bursts don't hammer the server.
     private var fullMembersRefreshAt: [String: Date] = [:]
-    private let avatarCache = NSCache<NSString, NSImage>()
+    @ObservationIgnored private let mediaService = RelayMediaService()
     private let intentDonation = IntentDonationService()
-    private var monitor: NWPathMonitor?
-    /// Observes system wake notifications.
-    private var wakeTask: Task<Void, Never>?
-    /// Pending debounced `restartSync`; replaced by each new trigger.
-    private var syncRestartTask: Task<Void, Never>?
-    /// Interface names of the last network path, to spot a switch
-    /// (e.g. Wi-Fi to Ethernet) that leaves connections bound to the old
-    /// interface dead while the path stays satisfied.
-    private var lastPathInterfaces: [String]?
-    /// Guards `restartSync` against overlapping with itself and with the
-    /// liveness watchdog while the loop is briefly stopped.
-    private var isRestartingSync = false
-    /// When sync was last restarted; the stall check measures from here
-    /// so a fresh loop gets its full window to deliver a first delta.
-    private var lastSyncRestartAt: Date?
     /// Gates `startSyncIfNeeded` until the adopt flow has attached the
     /// store and run its first sync. The path monitor fires
     /// immediately on install (before restore), and starting the live
@@ -502,7 +433,8 @@ final class RelayClient {
 
     init(keychain: any KeyStore = KeychainKeyStore()) {
         self.keychain = keychain
-        avatarCache.countLimit = 500
+        sessionPersistence = RelaySessionPersistence(keychain: keychain)
+        sessionAuthentication = RelaySessionAuthentication(keychain: keychain)
         lifecycleObservers = [
             NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification, object: nil,
@@ -557,45 +489,25 @@ final class RelayClient {
         guard ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" else {
             return
         }
-        let generation = UUID()
-        sessionPersistenceGeneration = generation
-        let sessionKey = KeyStoreKey(
-            service: Self.sessionService, account: Self.sessionAccount)
+        let generation = sessionPersistence.beginSession()
         let data: Data?
         do {
-            data = try await keychain.load(sessionKey)
+            data = try await sessionPersistence.load()
         } catch {
+            guard sessionPersistence.generation == generation else { return }
             RelayLog.session.error(
                 "Saved session unreadable (keychain load failed); staying logged out: \(error.localizedDescription, privacy: .private)")
             authState = .loggedOut
             return
         }
-        guard let data else {
-            RelayLog.session.info("No saved session in keychain")
+        guard sessionPersistence.generation == generation else { return }
+        let restored = await sessionAuthentication.restore(data: data)
+        guard sessionPersistence.generation == generation else { return }
+        guard let restored else {
             authState = .loggedOut
             return
         }
-        guard
-            let stored = try? JSONDecoder().decode(StoredSession.self, from: data),
-            let homeserver = URL(string: stored.homeserver)
-        else {
-            RelayLog.session.error("Saved session present but undecodable; staying logged out")
-            authState = .loggedOut
-            return
-        }
-        RelayLog.session.debug(
-            "Session loaded refreshToken=\(Self.fingerprint(of: stored.refreshToken), privacy: .public)")
-        let deviceId = DeviceId(stored.deviceId)
-        let client = await MatrixClient.restore(
-            homeserver: homeserver,
-            userId: UserId(unchecked: stored.userId),
-            deviceId: deviceId,
-            accessToken: stored.accessToken,
-            refreshToken: stored.refreshToken,
-            oidcClientId: stored.oidcClientId,
-            oidcTokenEndpoint: stored.oidcTokenEndpoint,
-            expiresAt: stored.expiresAt,
-            keystore: keychain)
+        let client = restored.client
         await installTokenRefresher(on: client, generation: generation)
         // The stored MXID may differ from the server-assigned one (e.g.
         // unqualified at login time); reconcile before adopting so rooms
@@ -610,31 +522,30 @@ final class RelayClient {
             RelayLog.session.warning(
                 "Identity reconciliation failed, using stored user ID: \(error.localizedDescription, privacy: .private)")
         }
-        await adopt(client: client, userId: client.userId?.value ?? stored.userId)
+        guard sessionPersistence.generation == generation else { return }
+        await adopt(client: client, userId: client.userId?.value ?? restored.userId,
+                    generation: generation)
     }
 
     /// Log in with username and password.
     func login(username: String, password: String, homeserver: String) async {
-        let generation = UUID()
-        sessionPersistenceGeneration = generation
+        let generation = sessionPersistence.beginSession()
         authState = .loggingIn
         do {
-            let url = try homeserverURL(homeserver)
-            let client = try await MatrixClient.login(
-                homeserver: url,
-                user: username,
-                password: password,
-                deviceDisplayName: "Relay (macOS)",
-                keystore: keychain)
+            let client = try await sessionAuthentication.login(
+                username: username, password: password, homeserver: homeserver)
+            guard sessionPersistence.generation == generation else { return }
             await installTokenRefresher(on: client, generation: generation)
             guard let userId = client.userId?.value else {
                 authState = .error("Sign in succeeded without a user ID.")
                 return
             }
-            try await persistSession(for: client, generation: generation)
+            try await sessionPersistence.persist(for: client, generation: generation)
+            guard sessionPersistence.generation == generation else { return }
             RelayLog.session.info("Signed in as \(userId, privacy: .private(mask: .hash))")
-            await adopt(client: client, userId: userId)
+            await adopt(client: client, userId: userId, generation: generation)
         } catch {
+            guard sessionPersistence.generation == generation else { return }
             RelayLog.session.error(
                 "Sign-in failed: \(error.localizedDescription, privacy: .private)")
             authState = .error(error.localizedDescription)
@@ -647,30 +558,17 @@ final class RelayClient {
         homeserver: String,
         openURL: @escaping @Sendable (URL) async throws -> URL
     ) async throws {
-        let generation = UUID()
-        sessionPersistenceGeneration = generation
-        let url = try homeserverURL(homeserver)
-        let pending = try await MatrixClient.prepareOIDCBrowserLogin(
-            homeserver: url, clientName: "Relay",
-            clientURI: "https://subpop.github.io/Relay",
-            logoURI: "https://subpop.github.io/Relay/logo-256.png",
-            redirectURI: "io.github.subpop.relay:/")
-        let callback = try await openURL(pending.authorizationURL)
-        guard
-            let components = URLComponents(url: callback, resolvingAgainstBaseURL: false),
-            let code = components.queryItems?.first(where: { $0.name == "code" })?.value,
-            let state = components.queryItems?.first(where: { $0.name == "state" })?.value
-        else {
-            throw RelayError.oauthInvalidURL
-        }
-        let client = try await MatrixClient.completeOIDCBrowserLogin(
-            pending, code: code, state: state, keystore: keychain)
+        let generation = sessionPersistence.beginSession()
+        let client = try await sessionAuthentication.oauthLogin(
+            homeserver: homeserver, openURL: openURL)
+        guard sessionPersistence.generation == generation else { throw CancellationError() }
         await installTokenRefresher(on: client, generation: generation)
         guard let userId = client.userId?.value else {
             throw RelayError.oauthInvalidURL
         }
-        try await persistSession(for: client, generation: generation)
-        await adopt(client: client, userId: userId)
+        try await sessionPersistence.persist(for: client, generation: generation)
+        guard sessionPersistence.generation == generation else { throw CancellationError() }
+        await adopt(client: client, userId: userId, generation: generation)
     }
 
     /// Sign out and clear the saved session.
@@ -685,11 +583,14 @@ final class RelayClient {
     /// Destructive: only call from explicit user action (never from
     /// alert dismissal, teardown, or error paths).
     func logout(reason: String = "explicit") async {
-        sessionPersistenceGeneration = UUID()
+        let generation = sessionPersistence.beginSession()
         stopTasks()
         let client = self.client
         let userId = client?.userId
         self.client = nil
+        verificationService?.stop()
+        verificationService = nil
+        roomOperations = nil
         authState = .loggedOut
         remoteSignOutNoticed = false
         advertisedUploadLimit = nil
@@ -701,8 +602,7 @@ final class RelayClient {
         pendingVerificationRequest = nil
         activeVerificationSession = nil
         shouldPresentVerificationSheet = false
-        notifiedEventIds = []
-        lastNotifiedEventTimestamp = [:]
+        notificationDelivery.reset()
         syncStats = SyncStats()
         recentActivity = []
         sessionStartedAt = nil
@@ -722,18 +622,8 @@ final class RelayClient {
         joinedRoomHistoryBackfillTasks = [:]
         await typingTracker.setLocalUser(nil)
         spaceChildIds = [:]
-        roomIndex = nil
-        timelinePayloadReader = nil
-        messageSender = nil
-        storeContainer = nil
-        storeWriter = nil
-        storeReader = nil
+        roomStore.reset(userId: userId)
         imagePackRefreshedRooms = []
-        if let userId,
-           let file = MatrixStore.databaseURL(for: userId)
-        {
-            MatrixStore.removeStoreFiles(file: file)
-        }
         UserDefaults.standard.removeObject(forKey: "selectedRoomId")
         RelayLog.session.info("Signed out (reason: \(reason, privacy: .public))")
         if let client {
@@ -741,31 +631,39 @@ final class RelayClient {
             await client.deleteLocalCryptoMaterial()
             try? await client.logout()
         }
-        try? await keychain.delete(KeyStoreKey(
-            service: Self.sessionService, account: Self.sessionAccount))
+        try? await sessionPersistence.delete(generation: generation)
     }
 
     /// Clear cached data and resync, staying logged in.
     func clearLocalData() async {
         guard let client, client.userId != nil else { return }
-        syncTask?.cancel()
+        let generation = sessionPersistence.generation
+        syncController.cancelLoop()
         didFinishStartupSync = false
         await stopSDKSync()
+        guard sessionPersistence.generation == generation, self.client === client else { return }
         await client.clearDeltaSinks()
         client.setMarkerHealer(nil)
         client.setCiphertextStore(nil)
         await client.setRoomStateProvider(nil)
-        await resetStore()
+        guard sessionPersistence.generation == generation, self.client === client else { return }
+        await resetStore(for: client)
+        guard sessionPersistence.generation == generation, self.client === client else { return }
         await openStore(for: client)
+        guard sessionPersistence.generation == generation, self.client === client else { return }
         syncState = .syncing
         do {
             try await initialSyncRoundTrip()
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             await scheduleRoomCacheRebuild().value
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             syncState = .running
             await refreshNotificationModes()
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             didFinishStartupSync = true
             startSyncLoop()
         } catch {
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             RelayLog.sync.error(
                 "Resync after cache clear failed: \(error.localizedDescription, privacy: .private)")
             if Self.isSessionInvalidation(error) {
@@ -800,7 +698,7 @@ final class RelayClient {
     /// Start the background sync loop if it is not already running.
     func startSyncIfNeeded() {
         guard
-            client != nil, syncTask == nil, isNetworkConnected,
+            client != nil, !syncController.hasLoop, isNetworkConnected,
             didFinishStartupSync
         else { return }
         startSyncLoop()
@@ -813,7 +711,7 @@ final class RelayClient {
 
     func subscribeToOpenRoom(_ roomId: RoomId) async {
         openRoomSubscriptions.insert(roomId)
-        guard usingSlidingSync, let client else { return }
+        guard syncController.usingSlidingSync, let client else { return }
         await client.slidingSync.subscribe(
             roomId,
             requiredState: SlidingSyncClient.defaultLists["main"]?.requiredState,
@@ -822,7 +720,7 @@ final class RelayClient {
 
     func unsubscribeFromOpenRoom(_ roomId: RoomId) async {
         openRoomSubscriptions.remove(roomId)
-        guard usingSlidingSync, let client else { return }
+        guard syncController.usingSlidingSync, let client else { return }
         await client.slidingSync.unsubscribe(roomId)
     }
 
@@ -851,7 +749,7 @@ final class RelayClient {
                 publishPendingJoinedRoom(joinedRoomId)
             }
             cachedInvitedRooms.removeAll { $0.roomId == joinedRoomId }
-            if usingSlidingSync {
+            if syncController.usingSlidingSync {
                 let requiredState = SlidingSyncClient.defaultLists["main"]?.requiredState
                 await client.slidingSync.subscribe(joinedRoomId, requiredState: requiredState)
             }
@@ -1104,50 +1002,14 @@ final class RelayClient {
     /// first, so pruned server media still resolves when previously
     /// fetched. Returns nil on failure (logged once per MXC).
     func downloadMedia(mxcURL: String) async -> Data? {
-        if let hit = await MediaDiskCache.shared.read(key: mxcURL) {
-            return hit
-        }
-        guard let client, let uri = try? MXCURI(mxcURL) else { return nil }
-        do {
-            let data = try await client.media.download(uri)
-            await MediaDiskCache.shared.write(key: mxcURL, data: data)
-            return data
-        } catch {
-            logMediaFailure("download", mxcURL: mxcURL, error: error)
-            return nil
-        }
+        await mediaService.downloadMedia(mxcURL: mxcURL, client: client)
     }
 
     /// Download and decrypt an encrypted file, or nil on failure. Only the
     /// encrypted bytes are cached; decryption happens on every call.
     func downloadDecryptedMedia(file: EncryptedFile) async -> Data? {
-        await decryptedMedia(file, cacheKey: file.url)
+        await mediaService.downloadDecryptedMedia(file: file, client: client)
     }
-
-    /// Fetch an encrypted file's ciphertext (from the disk cache when
-    /// present) and decrypt it in memory. A cached entry that no longer
-    /// decrypts falls through to a fresh download.
-    private func decryptedMedia(_ file: EncryptedFile, cacheKey: String) async -> Data? {
-        let key = MediaDiskCache.encryptedKey(cacheKey)
-        if let cached = await MediaDiskCache.shared.read(key: key),
-            let decrypted = try? MediaClient.decryptFile(cached, file: file) {
-            return decrypted
-        }
-        guard let client, let uri = try? MXCURI(file.url) else { return nil }
-        do {
-            let raw = try await client.media.download(uri)
-            let decrypted = try MediaClient.decryptFile(raw, file: file)
-            await MediaDiskCache.shared.write(key: key, data: raw)
-            return decrypted
-        } catch {
-            logMediaFailure("decrypted-download", mxcURL: file.url, error: error)
-            return nil
-        }
-    }
-
-    /// Deduplicated debug logging for media failures (scrolling would
-    /// otherwise spam one entry per row appearance).
-    private var loggedMediaFailures = Set<String>()
 
     /// Newest event ID already marked read per room (plus whether the
     /// *public* room receipt was sent), so repeat triggers without new
@@ -1160,23 +1022,10 @@ final class RelayClient {
     /// until a newer event arrives.
     private var optimisticReadMarkers: [String: String] = [:]
 
-    private func logMediaFailure(_ operation: String, mxcURL: String, error: Error) {
-        let key = "\(operation):\(mxcURL)"
-        guard !loggedMediaFailures.contains(key) else { return }
-        loggedMediaFailures.insert(key)
-        Task {
-            RelayLog.media.debug(
-                "Media \(operation, privacy: .public) failed for \(mxcURL, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
-        }
-    }
-
     /// Download the full bytes for a timeline attachment, decrypting when
     /// the event carries an encrypted file reference.
     func mediaBytes(_ download: MediaFileHelper.Download) async -> Data? {
-        if let encrypted = download.encryptedFile {
-            return await downloadDecryptedMedia(file: encrypted)
-        }
-        return await downloadMedia(mxcURL: download.mxcURL)
+        await mediaService.mediaBytes(download, client: client)
     }
 
     /// Download a thumbnail for a timeline attachment. Prefers the
@@ -1189,24 +1038,7 @@ final class RelayClient {
     func mediaThumbnail(
         _ download: MediaFileHelper.Download, width: UInt64, height: UInt64
     ) async -> Data? {
-        let cacheKey = "\(download.mxcURL)_thumb_\(width)x\(height)"
-        if let encrypted = download.encryptedThumbnail {
-            if let decrypted = await decryptedMedia(encrypted, cacheKey: cacheKey) {
-                return decrypted
-            }
-        } else if let hit = await MediaDiskCache.shared.read(key: cacheKey) {
-            return hit
-        }
-        guard let client else { return nil }
-        let thumbMXC = download.thumbnailMXCURL ?? download.mxcURL
-        if let uri = try? MXCURI(thumbMXC),
-           let data = try? await client.media.thumbnail(
-               uri, width: Int(width), height: Int(height)),
-           !data.isEmpty, NSImage(data: data) != nil {
-            await MediaDiskCache.shared.write(key: cacheKey, data: data)
-            return data
-        }
-        return await mediaBytes(download)
+        await mediaService.mediaThumbnail(download, width: width, height: height, client: client)
     }
 
     /// Make a timeline view model for a room, or nil when unknown.
@@ -1222,71 +1054,7 @@ final class RelayClient {
     /// Download (and cache) an avatar thumbnail, falling back to the
     /// full image when the server has no thumbnail for the MXC.
     func avatarThumbnail(mxcURL: String, size: CGFloat) async -> NSImage? {
-        let key = "\(mxcURL)-\(Int(size))" as NSString
-        if let cached = avatarCache.object(forKey: key) {
-            return cached
-        }
-        // Disk keys embed the requested pixel size, so probe the exact
-        // key first, then other cached sizes largest-first: a downscaled
-        // larger thumbnail beats initials whenever the server copy is gone.
-        let px = UInt64(size * 2)
-        for probe in Self.thumbnailProbeSizes(px: px) {
-            let diskKey = "\(mxcURL)_\(probe)"
-            if let data = await MediaDiskCache.shared.read(key: diskKey),
-                let image = NSImage(data: data) {
-                avatarCache.setObject(image, forKey: key)
-                return image
-            }
-        }
-        guard let client, let uri = try? MXCURI(mxcURL) else { return nil }
-        let pixels = Int(size * 2)
-        let diskKey = "\(mxcURL)_\(px)"
-        if let data = try? await client.media.thumbnail(
-            uri, width: pixels, height: pixels),
-            let image = NSImage(data: data) {
-            avatarCache.setObject(image, forKey: key)
-            await MediaDiskCache.shared.write(key: diskKey, data: data)
-            return image
-        }
-        guard let data = await downloadMedia(mxcURL: mxcURL),
-              let image = NSImage(data: data) else {
-            logMediaFailure(
-                "avatar-thumbnail", mxcURL: mxcURL,
-                error: MediaFileHelper.MediaFileError.downloadFailed)
-            return nil
-        }
-        avatarCache.setObject(image, forKey: key)
-        await MediaDiskCache.shared.write(key: diskKey, data: data)
-        return image
-    }
-
-    /// Thumbnail pixel sizes to probe, exact size first then
-    /// largest-first fallbacks.
-    private static func thumbnailProbeSizes(px: UInt64) -> [UInt64] {
-        [px]
-            + [320, 256, 192, 160, 144, 128, 120, 96, 80, 72, 64, 56, 48, 32]
-            .filter { $0 != px }
-    }
-
-    /// Avatar bytes for the share-extension room cache, read straight
-    /// from the media disk cache without decoding. The sweep runs on
-    /// every room-list change, so routing through `avatarThumbnail`
-    /// would inflate every avatar into an NSImage (plus an uncompressed
-    /// TIFF) on each pass. Only a disk miss falls back to the download
-    /// path, which repopulates the disk cache for later sweeps.
-    private func shareCacheAvatarData(mxcURL: String, size: CGFloat) async -> Data? {
-        let px = UInt64(size * 2)
-        for probe in Self.thumbnailProbeSizes(px: px) {
-            if let data = await MediaDiskCache.shared.read(
-                key: "\(mxcURL)_\(probe)")
-            {
-                return data
-            }
-        }
-        guard let image = await avatarThumbnail(mxcURL: mxcURL, size: size) else {
-            return nil
-        }
-        return image.tiffRepresentation
+        await mediaService.avatarThumbnail(mxcURL: mxcURL, size: size, client: client)
     }
 
     /// Effective notification mode for a room (override or type default).
@@ -1365,81 +1133,28 @@ final class RelayClient {
         }
     }
 
-    // MARK: - Encryption Bootstrap
-
-    /// Publish this session's device keys and one-time keys.
-    ///
-    /// Restores the persisted device identity (or generates and stores a
-    /// fresh one), uploads the device keys (`/keys/upload`), then brings
-    /// up Olm key exchange on the same identity. Mirrors the `mx` CLI's
-    /// `ensureDeviceIdentity` startup sequence. Throws so callers can
-    /// decide how to surface failures; without it, peers cannot resolve
-    /// this device's keys and verification requests go unanswered.
-    static func bootstrapEncryption(
-        on client: MatrixClient, keystore: (any KeyStore)? = nil
-    ) async throws {
-        guard let userId = client.userId, let deviceId = client.deviceId
-        else {
-            throw RelayError.sessionsFailed(
-                "Encryption bootstrap: missing session.")
-        }
-        let store = DeviceIdentityStore(keystore: keystore)
-        let identity = DeviceIdentity(
-            transport: client.transport, session: client.session)
-        if let backup = await store.load(userId: userId, deviceId: deviceId) {
-            try await identity.restore(backup)
-        } else {
-            await identity.generate()
-            if let backup = await identity.backup() {
-                try await store.save(backup, userId: userId, deviceId: deviceId)
-            }
-        }
-        try await identity.upload()
-        if let backup = await identity.backup() {
-            let material = try DeviceIdentityKeys.restore(backup)
-            try await client.olm.configure(
-                identity: material, userId: userId, deviceId: deviceId)
-            try await client.olm.ensureKeys()
-        }
-    }
-
     // MARK: - Verification
 
     /// Refresh cross-signing verification state.
     func refreshVerificationState() async {
-        guard let client else { return }
-        await client.refreshVerificationState()
-        isSessionVerified = client.isSessionVerified
-        hasCheckedVerificationState = client.hasCheckedVerificationState
+        guard let verificationService else { return }
+        let state = await verificationService.refreshState()
+        guard self.verificationService === verificationService else { return }
+        isSessionVerified = state.verified
+        hasCheckedVerificationState = state.checked
     }
 
     /// Key backup and account recovery status.
     func encryptionStatus() async -> EncryptionStatus {
-        guard let client else { return EncryptionStatus() }
-        return await client.encryptionStatus()
+        guard let verificationService else { return EncryptionStatus() }
+        return await verificationService.encryptionStatus()
     }
 
     /// Verified/unverified counts for this account's other sessions.
     /// Nil when logged out or the key query fails.
     func otherDeviceVerificationCounts() async -> (verified: Int, unverified: Int)? {
-        guard let client, let userId = client.userId, let ownDevice = client.deviceId else {
-            return nil
-        }
-        guard let queried = try? await client.keys.queryKeys(users: [userId]),
-            let devices = queried.deviceKeys[userId.value]
-        else {
-            return nil
-        }
-        var verified = 0
-        var unverified = 0
-        for (deviceId, device) in devices where deviceId != ownDevice.value {
-            if await client.crossSigning.isDeviceVerified(device) {
-                verified += 1
-            } else {
-                unverified += 1
-            }
-        }
-        return (verified, unverified)
+        guard let verificationService else { return nil }
+        return await verificationService.otherDeviceVerificationCounts()
     }
 
     /// Account capabilities advertised by the server. Nil when logged out
@@ -1488,24 +1203,18 @@ final class RelayClient {
         if pendingVerificationRequest == request {
             pendingVerificationRequest = nil
         }
-        guard let client else { return }
-        try? await client.verifications.declineRequest(
-            MatrixKit.IncomingVerificationRequest(
-                transactionId: request.flowId,
-                sender: UserId(unchecked: request.senderId),
-                deviceId: request.deviceId))
+        await verificationService?.declineRequest(request)
     }
 
     /// The shared verification monitor, for driving SAS flows.
     func verificationMonitor() async -> VerificationMonitor? {
-        client?.verifications
+        verificationService?.monitor
     }
 
     /// Start verifying a peer device (requester role).
     func requestVerification(userId: String, deviceId: String?) async throws -> VerificationSession {
-        guard let client else { throw RelayError.notLoggedIn }
-        return try await client.verifications.requestVerification(
-            userId: UserId(unchecked: userId), deviceId: deviceId)
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        return try await verificationService.requestVerification(userId: userId, deviceId: deviceId)
     }
 
     /// Accept the pending incoming verification request (responder role).
@@ -1526,12 +1235,8 @@ final class RelayClient {
     func acceptVerificationRequest(
         _ request: IncomingVerification
     ) async throws -> VerificationSession {
-        guard let client else { throw RelayError.notLoggedIn }
-        let session = try await client.verifications.acceptRequest(
-            MatrixKit.IncomingVerificationRequest(
-                transactionId: request.flowId,
-                sender: UserId(unchecked: request.senderId),
-                deviceId: request.deviceId))
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        let session = try await verificationService.acceptRequest(request)
         pendingVerificationRequest = nil
         return session
     }
@@ -1540,8 +1245,8 @@ final class RelayClient {
     /// ed25519 key plus the cross-signing master key when available. The
     /// monitor drives the rest of the flow (done) itself.
     func confirmVerification(_ session: VerificationSession) async throws {
-        guard let client else { throw RelayError.notLoggedIn }
-        try await client.verifications.confirm(session)
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        try await verificationService.confirm(session)
     }
 
     /// Post-SAS trust step for a completed self-verification (mirrors mx
@@ -1553,24 +1258,8 @@ final class RelayClient {
     func completeSelfVerification(
         _ session: VerificationSession
     ) async throws -> SelfVerifyCompletion? {
-        guard let client else { throw RelayError.notLoggedIn }
-        guard let userId = client.userId, await session.peerUserId == userId else {
-            return nil
-        }
-        if await client.crossSigning.hasKeys {
-            guard let peerDevice = await session.peerDeviceId else { return .verified }
-            try await client.crossSigning.signDevice(
-                userId: userId, deviceId: DeviceId(peerDevice))
-            RelayLog.session.info(
-                "Signed peer device \(userId, privacy: .private(mask: .hash)):\(peerDevice, privacy: .private(mask: .hash))")
-            return .verified
-        }
-        let peerDevice = await session.peerDeviceId
-        _ = try await client.secrets.requestSecrets(
-            from: userId, deviceId: peerDevice)
-        RelayLog.session.info(
-            "Requested cross-signing secrets: approve key sharing on \(peerDevice ?? "your other device", privacy: .private(mask: .hash))")
-        return .waitingForKeyShare
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        return try await verificationService.completeSelfVerification(session)
     }
 
     /// Recover 4S secrets with an `Es...` recovery key: unlocks secret
@@ -1581,8 +1270,8 @@ final class RelayClient {
         withRecoveryKey key: String,
         progress: (@Sendable (KeyFetchProgress) async -> Void)? = nil
     ) async throws -> RecoveryOutcome {
-        guard let client else { throw RelayError.notLoggedIn }
-        return try await client.recover(withRecoveryKey: key, progress: progress)
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        return try await verificationService.recover(withRecoveryKey: key, progress: progress)
     }
 
     /// Recover 4S secrets with the account passphrase. CPU-heavy by
@@ -1591,8 +1280,8 @@ final class RelayClient {
         withPassphrase passphrase: String,
         progress: (@Sendable (KeyFetchProgress) async -> Void)? = nil
     ) async throws -> RecoveryOutcome {
-        guard let client else { throw RelayError.notLoggedIn }
-        return try await client.recover(withPassphrase: passphrase, progress: progress)
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        return try await verificationService.recover(withPassphrase: passphrase, progress: progress)
     }
 
     /// Download and import every backed-up megolm session. Separate
@@ -1602,14 +1291,14 @@ final class RelayClient {
         privateKey: Data,
         progress: (@Sendable (KeyFetchProgress) async -> Void)? = nil
     ) async throws -> Int {
-        guard let client else { throw RelayError.notLoggedIn }
-        return try await client.restoreKeyBackup(privateKey: privateKey, progress: progress)
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        return try await verificationService.restoreKeyBackup(privateKey: privateKey, progress: progress)
     }
 
     /// Fires when incoming secret halves finish the set.
     func secretShareEvents() async -> AsyncStream<SecretShareEvent>? {
-        guard let client else { return nil }
-        return await client.secrets.events()
+        guard let verificationService else { return nil }
+        return await verificationService.secretShareEvents()
     }
 
     /// Ask a verified peer device for the key-backup private key
@@ -1618,34 +1307,31 @@ final class RelayClient {
     /// Pass nil to ask all devices. Only peers holding the key answer.
     @discardableResult
     func requestBackupKey(from deviceId: String?) async throws -> String {
-        guard let client, let userId = client.userId else {
-            throw RelayError.notLoggedIn
-        }
-        return try await client.requestBackupKey(
-            from: userId, deviceId: deviceId)
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        return try await verificationService.requestBackupKey(from: deviceId)
     }
 
     /// This device's standing with the account's key backup, or nil when
     /// logged out or the server cannot be reached.
     func keyBackupStatus() async -> KeyBackupStatus? {
-        guard let client else { return nil }
-        return try? await client.keyBackupStatus()
+        guard let verificationService else { return nil }
+        return await verificationService.keyBackupStatus()
     }
 
     /// Create the account's first key backup, with the recovery key to
     /// show the user. Throws when the account already has a backup.
     func setUpKeyBackup() async throws -> NewKeyBackup {
-        guard let client else { throw RelayError.notLoggedIn }
-        return try await client.setUpKeyBackup()
+        guard let verificationService else { throw RelayError.notLoggedIn }
+        return try await verificationService.setUpKeyBackup()
     }
 
     /// Upload every pending message key to the key backup now. Reports a
     /// failure to the user and returns nil; otherwise returns the
     /// resulting status.
     func backUpKeysNow() async -> KeyBackupStatus? {
-        guard let client else { return nil }
+        guard let verificationService else { return nil }
         do {
-            return try await client.backUpKeysNow()
+            return try await verificationService.backUpKeysNow()
         } catch {
             errorReporter.report(.keyBackupUploadFailed(error.localizedDescription))
             return nil
@@ -1656,12 +1342,7 @@ final class RelayClient {
     /// account's current backup. A key left over from a backup that was
     /// since replaced decrypts nothing, so it reads as absent.
     func storedBackupKey() async -> Data? {
-        guard
-            let client, let key = await client.secrets.backupKey(),
-            let info = try? await client.backup.backupInfo(),
-            info.accepts(privateKey: key)
-        else { return nil }
-        return key
+        await verificationService?.storedBackupKey()
     }
 
     /// Restore the key backup in the background via ``keyFetch``, with
@@ -1670,47 +1351,26 @@ final class RelayClient {
     /// it already holds to the coordinator directly.
     func startBackupRestore() {
         guard !keyFetch.isRestoring else { return }
-        Task {
-            guard await encryptionStatus().backupEnabled else {
+        Task { [weak self] in
+            guard let self else { return }
+            guard let verificationService else {
                 errorReporter.report(.keyBackupRestoreFailed(
                     "Key backup is not enabled for this account."))
                 return
             }
-            if let key = await storedBackupKey() {
+            let result = await verificationService.backupKeyForRestore()
+            guard self.verificationService === verificationService else { return }
+            switch result {
+            case .backupDisabled:
+                errorReporter.report(.keyBackupRestoreFailed(
+                    "Key backup is not enabled for this account."))
+            case .unavailable:
+                errorReporter.report(.keyBackupRestoreFailed(
+                    "No device answered the backup key request."))
+            case .available(let key):
                 keyFetch.startBackupRestore(
                     title: "Restoring message history", backupKey: key)
-                return
             }
-            guard (try? await requestBackupKey(from: nil)) != nil else {
-                errorReporter.report(.keyBackupRestoreFailed(
-                    "No device answered the backup key request."))
-                return
-            }
-            guard let stream = await secretShareEvents() else { return }
-            let key = await withTaskGroup(of: Data?.self) { group in
-                group.addTask {
-                    for await event in stream {
-                        if case .backupKeyReceived(let key) = event {
-                            return key
-                        }
-                    }
-                    return nil
-                }
-                group.addTask {
-                    try? await Task.sleep(for: .seconds(15))
-                    return nil
-                }
-                let first = await group.next() ?? nil
-                group.cancelAll()
-                return first
-            }
-            guard let key else {
-                errorReporter.report(.keyBackupRestoreFailed(
-                    "No device answered the backup key request."))
-                return
-            }
-            keyFetch.startBackupRestore(
-                title: "Restoring message history", backupKey: key)
         }
     }
 
@@ -2200,7 +1860,7 @@ final class RelayClient {
             roomId, name: name, topic: topic, avatarURL: avatarURL,
             canonicalAlias: canonicalAlias ?? (idOrAlias.hasPrefix("#") ? idOrAlias : nil),
             isSpace: isSpace)
-        if usingSlidingSync {
+        if syncController.usingSlidingSync {
             let requiredState = SlidingSyncClient.defaultLists["main"]?.requiredState
             await client.slidingSync.subscribe(roomId, requiredState: requiredState)
         }
@@ -2399,63 +2059,12 @@ final class RelayClient {
         parentSpaceId: String? = nil, isDirect: Bool = false,
         avatarData: Data? = nil, avatarMimeType: String? = nil
     ) async throws -> String {
-        guard let client else { throw RelayError.notLoggedIn }
-        var request = CreateRoomRequest(
-            visibility: isPublic ? .public : .private,
-            name: name, topic: topic)
-        var initialState: [InitialStateEvent] = []
-        if let avatarData, let avatarMimeType {
-            let mxc = try await client.media.upload(avatarData, mimeType: avatarMimeType)
-            initialState.append(InitialStateEvent(
-                type: "m.room.avatar",
-                content: ["url": .string(mxc.value)]))
-        }
-        if isDirect {
-            request.isDirect = true
-        }
-        if let address, isPublic {
-            request.roomAliasName = address
-        }
-        if isSpace {
-            request.creationContent = ["type": .string("m.space")]
-            if parentSpaceId != nil, let via = localServerName {
-                initialState.append(InitialStateEvent(
-                    type: "m.space.parent",
-                    content: [
-                        "canonical": .bool(true),
-                        "via": .array([.string(via)]),
-                    ]))
-            }
-        } else if isEncrypted {
-            initialState.append(InitialStateEvent(
-                type: "m.room.encryption",
-                content: ["algorithm": .string("m.megolm.v1.aes-sha2")]))
-        }
-        if !initialState.isEmpty {
-            request.initialState = initialState
-        }
-        if !isSpace {
-            // Let ordinary members publish `m.call.member` state so anyone
-            // can join a call. Without this the event defaults to
-            // `state_default` (50) and joins fail with M_FORBIDDEN.
-            request.powerLevelContentOverride = [
-                "events": .object(["org.matrix.msc3401.call.member": .int(0)])
-            ]
-        }
-        let roomId = try await client.createRoom(request)
-        // Spec creator behavior: record the room in our own `m.direct`.
-        // Best effort (creation is not idempotent, so a bookkeeping
-        // failure must not fail the call).
-        if isDirect, let userId = client.userId {
-            do {
-                try await client.accountData.setDirectRoom(
-                    roomId, for: userId, isDirect: true)
-            } catch {
-                RelayLog.messaging.warning(
-                    "m.direct record failed for \(roomId.value, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
-            }
-        }
-        return roomId.value
+        guard let roomOperations else { throw RelayError.notLoggedIn }
+        return try await roomOperations.createRoom(
+            name: name, topic: topic, address: address,
+            isPublic: isPublic, isEncrypted: isEncrypted, isSpace: isSpace,
+            parentSpaceId: parentSpaceId, isDirect: isDirect,
+            avatarData: avatarData, avatarMimeType: avatarMimeType)
     }
 
     /// Open or create a direct-message room with a user.
@@ -2465,44 +2074,8 @@ final class RelayClient {
     /// encrypted DM room, invites the user, and records the room in our
     /// own `m.direct` (best effort, like ``createRoom(isDirect:)``).
     func createDirectMessage(userId: String) async throws -> String {
-        guard let client else { throw RelayError.notLoggedIn }
-        let peerId = UserId(unchecked: userId)
-        if let selfId = client.userId {
-            let expected: Set<UserId> = [selfId, peerId]
-            if let existing = rooms.first(where: { room in
-                guard room.membership == .join, room.presentsAsDirect else { return false }
-                let joined = Set(room.memberDetails.filter { $0.value.membership == .join }.keys)
-                return joined == expected
-            }) {
-                return existing.roomId.value
-            }
-        }
-        var request = CreateRoomRequest(
-            visibility: .private,
-            invite: [peerId],
-            preset: .trustedPrivateChat,
-            isDirect: true)
-        request.initialState = [
-            InitialStateEvent(
-                type: "m.room.encryption",
-                content: ["algorithm": .string("m.megolm.v1.aes-sha2")])
-        ]
-        // Let ordinary members publish `m.call.member` state so anyone
-        // can join a call (mirrors ``createRoom``).
-        request.powerLevelContentOverride = [
-            "events": .object(["org.matrix.msc3401.call.member": .int(0)])
-        ]
-        let roomId = try await client.createRoom(request)
-        if let selfId = client.userId {
-            do {
-                try await client.accountData.setDirectRoom(
-                    roomId, for: selfId, isDirect: true)
-            } catch {
-                RelayLog.messaging.warning(
-                    "m.direct record failed for \(roomId.value, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
-            }
-        }
-        return roomId.value
+        guard let roomOperations else { throw RelayError.notLoggedIn }
+        return try await roomOperations.createDirectMessage(userId: userId, joinedRooms: rooms)
     }
 
     /// Add a room to a space.
@@ -2510,18 +2083,12 @@ final class RelayClient {
     /// The child edge carries the local server as `via` so other users can
     /// route joins into the child.
     func addChildToSpace(childId: String, spaceId: String) async throws {
-        guard let client else { return }
-        try await client.spaces.addChild(
-            RoomId(unchecked: childId),
-            to: RoomId(unchecked: spaceId),
-            via: localServerName.map { [$0] } ?? [])
+        try await roomOperations?.addChildToSpace(childId: childId, spaceId: spaceId)
     }
 
     /// Remove a room from a space.
     func removeChildFromSpace(childId: String, spaceId: String) async throws {
-        guard let client else { return }
-        try await client.spaces.removeChild(
-            RoomId(unchecked: childId), from: RoomId(unchecked: spaceId))
+        try await roomOperations?.removeChildFromSpace(childId: childId, spaceId: spaceId)
     }
 
     /// A space's children hierarchy page plus the current level's
@@ -2541,16 +2108,8 @@ final class RelayClient {
         directChildren: [SpaceChildEdge],
         nextBatch: String?
     ) {
-        guard let client else { return ([], [], [], nil) }
-        let (children, direct, edges, next) = try await client.spaces.hierarchy(
-            RoomId(unchecked: spaceId),
-            from: since.map(BatchToken.init(_:)),
-            limit: 100)
-        return (
-            children,
-            Set(direct.map(\.value)),
-            edges,
-            next?.value)
+        guard let roomOperations else { return ([], [], [], nil) }
+        return try await roomOperations.spaceHierarchy(spaceId: spaceId, since: since)
     }
 
     /// Last-fetched hierarchy rows for a space from the local store (no
@@ -2562,7 +2121,7 @@ final class RelayClient {
         directChildren: [SpaceChildEdge],
         nextBatch: String?
     ) {
-        guard let container = storeContainer else { return ([], [], nil) }
+        guard let container = roomStore.container else { return ([], [], nil) }
         let context = ModelContext(container)
         let id = spaceId
         guard let row = try? context.fetch(
@@ -2577,14 +2136,14 @@ final class RelayClient {
 
     /// Spaces the user can add children to.
     func editableSpaces() async throws -> [EditableSpace] {
-        guard let client else { return [] }
-        return try await client.spaces.editableSpaces()
+        guard let roomOperations else { return [] }
+        return try await roomOperations.editableSpaces()
     }
 
     /// Joined children listed while leaving a space.
     func leaveCandidates(spaceId: String) async throws -> [LeaveSpaceChild] {
-        guard let client else { return [] }
-        return try await client.spaces.leaveCandidates(spaceId: RoomId(unchecked: spaceId))
+        guard let roomOperations else { return [] }
+        return try await roomOperations.leaveCandidates(spaceId: spaceId)
     }
 
     /// Leave a space and optionally its joined children.
@@ -2663,7 +2222,8 @@ final class RelayClient {
             for room in snapshot {
                 let avatarData: Data?
                 if let mxc = room.avatarMXC {
-                    avatarData = await self.shareCacheAvatarData(mxcURL: mxc, size: 72)
+                    avatarData = await self.mediaService.shareCacheAvatarData(
+                        mxcURL: mxc, size: 72, client: self.client)
                 } else {
                     avatarData = nil
                 }
@@ -2821,13 +2381,17 @@ final class RelayClient {
 
     // MARK: - Private
 
-    private func adopt(client: MatrixClient, userId: String) async {
+    private func adopt(client: MatrixClient, userId: String, generation: UUID) async {
+        guard sessionPersistence.generation == generation else { return }
         self.client = client
+        verificationService = RelayVerificationService(client: client)
+        roomOperations = RelayRoomOperations(client: client)
         authState = .loggedIn(userId: userId)
         remoteSignOutNoticed = false
         resetActivityState()
         let isOIDC = await client.session.isOIDC
         let hasRefreshToken = await client.session.refreshToken != nil
+        guard sessionPersistence.generation == generation, self.client === client else { return }
         RelayLog.session.debug(
             "Session adopted oidc=\(isOIDC, privacy: .public) hasRefreshToken=\(hasRefreshToken, privacy: .public)")
         startNetworkMonitor()
@@ -2836,51 +2400,61 @@ final class RelayClient {
         // route to-device crypto traffic and restore room keys. Bootstrap
         // failures are non-fatal: plaintext sync still works.
         do {
-            try await RelayClient.bootstrapEncryption(
+            try await RelayVerificationService.bootstrapEncryption(
                 on: client, keystore: keychain)
             await client.secrets.autoload()
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             RelayLog.session.debug("Device keys published")
             recordActivity("Device keys published")
         } catch {
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             RelayLog.session.warning(
                 "Encryption bootstrap failed: \(error.localizedDescription, privacy: .private)")
             recordActivity("Encryption bootstrap failed")
         }
         await client.setRoomKeySharingPolicy(.crossSignedOnly)
         await client.configureEncryption()
+        guard sessionPersistence.generation == generation, self.client === client else { return }
         // Attach the normalized store before the first sync: every delta
         // persists through the writer, and the stored cursor turns the
         // first sync incremental on relaunch. Rooms render from disk
         // immediately (see `scheduleRoomCacheRebuild()`), before sync completes.
         await openStore(for: client)
+        guard sessionPersistence.generation == generation, self.client === client else { return }
         scheduleRoomCacheRebuild()
         RelayLog.store.debug("Store attached")
         syncState = .syncing
         do {
             RelayLog.sync.debug("Starting initial sync")
             try await initialSyncRoundTrip()
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             RelayLog.sync.debug("Initial sync request done")
             await scheduleRoomCacheRebuild().value
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             // Heal rooms whose avatar update sync missed (e.g. delivered
             // only inside a timeline window): one cheap state-event fetch
             // each. DMs are skipped since they present a member avatar.
             for room in rooms
                 where room.avatarURL == nil && !room.presentsAsDirect
             {
+                guard sessionPersistence.generation == generation, self.client === client else { return }
                 if await healMissingAvatar(roomId: room.roomId) {
                     RelayLog.store.info(
                         "Healed missing room avatar room=\(room.roomId.value, privacy: .private(mask: .hash))")
                 }
             }
-            await persistSessionLoudly(for: client, context: "initial sync")
+            guard sessionPersistence.generation == generation, self.client === client else { return }
+            await persistSessionLoudly(
+                for: client, context: "initial sync", generation: generation)
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             hasLoadedRooms = true
             syncState = .running
             RelayLog.sync.info("Initial sync completed")
             recordActivity("Initial sync completed")
-            startVerificationMonitor()
-            startSecretsMonitor()
+            startVerificationMonitors()
             startNotificationMonitor()
             await refreshVerificationState()
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             Task { @MainActor [weak self, client] in
                 let count = await client.retryTimelineDecryption()
                 guard let self, let currentClient = self.client,
@@ -2895,12 +2469,14 @@ final class RelayClient {
                 self.recordActivity("Retried decryption for stored messages")
             }
         } catch is CancellationError {
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             // The caller went away mid-sync (e.g. a torn-down view task),
             // not a sync failure: leave state alone, the live loop starting
             // below takes over.
             RelayLog.sync.debug("Initial sync cancelled by caller")
             recordActivity("Initial sync cancelled")
         } catch {
+            guard sessionPersistence.generation == generation, self.client === client else { return }
             RelayLog.sync.error(
                 "Initial sync failed: \(error.localizedDescription, privacy: .private)")
             if Self.isSessionInvalidation(error) {
@@ -2921,83 +2497,51 @@ final class RelayClient {
         // badge suppression). Refreshes are safe to repeat: entries are
         // keyed by room ID.
         await refreshNotificationModes()
+        guard sessionPersistence.generation == generation, self.client === client else { return }
+        guard !remoteSignOutNoticed else { return }
         refreshShareRoomCache()
         startSessionServices()
     }
 
     private func startSyncLoop() {
-        guard let client, syncTask == nil else { return }
-        syncStopRequested = false
-        // The Labs sliding-sync experiment replaces the classic loop.
-        // Unknown versions proceed optimistically; known-unsupported
-        // servers fall back to classic sync (the toggle is disabled there).
-        let useSliding = isSlidingSyncEnabled && client.canUseSlidingSync
-        usingSlidingSync = useSliding
-        syncTask = Task {
-            do {
-                if useSliding {
-                    let subscriptions = Dictionary(uniqueKeysWithValues:
-                        openRoomSubscriptions.map { roomId in
-                            (roomId, SlidingSyncRoomSubscription(
-                                requiredState: SlidingSyncClient.defaultLists["main"]?.requiredState,
-                                timelineLimit: 50))
-                        })
-                    try await client.startSlidingSync(subscriptions: subscriptions)
-                } else {
-                    try await client.startSync(filter: .leanInitial)
-                }
-            } catch {
-                if Self.isSessionInvalidation(error) {
-                    // Verify on a fresh task: this task's epilogue clears
-                    // `syncTask`, so resuming inline would orphan the
-                    // replacement loop's handle.
-                    let hint = Self.softLogoutHint(error)
-                    Task {
-                        await self.confirmSessionInvalidation(
-                            source: "sync loop", softLogout: hint)
-                    }
-                } else {
-                    RelayLog.sync.error(
-                        "Sync loop stopped: \(error.localizedDescription, privacy: .private)")
-                    if syncState == .running {
-                        syncState = .error(error.localizedDescription)
-                        syncStats.recordError(error.localizedDescription)
-                        recordActivity("Sync loop stopped")
-                    }
-                }
-            }
-            syncTask = nil
-        }
-        startSyncWatchLoop()
+        guard let client else { return }
+        syncController.startLoop(
+            client: client, slidingEnabled: isSlidingSyncEnabled,
+            openRooms: openRoomSubscriptions,
+            onError: { [weak self] error in self?.handleSyncLoopError(error) },
+            checkLiveness: { [weak self] in await self?.checkSyncLiveness() })
+        isUsingSlidingSync = syncController.usingSlidingSync
     }
 
-    /// Watchdog for silent sync-loop death. MatrixKit ends a revoked-token
-    /// loop by finishing its delta stream (sync status back to `.idle`)
-    /// rather than throwing, so `startSyncLoop` never sees it. When the
-    /// loop dies unexpectedly with the network up, verify with `whoami`:
-    /// a rejected token means remote sign-out, anything else restarts
-    /// the loop and lets the SDK's own retry/backoff take over.
-    private func startSyncWatchLoop() {
-        guard syncWatchTask == nil else { return }
-        syncWatchTask = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { return }
-                await checkSyncLiveness()
+    private func handleSyncLoopError(_ error: Error) {
+        if Self.isSessionInvalidation(error) {
+            let hint = Self.softLogoutHint(error)
+            Task {
+                await confirmSessionInvalidation(source: "sync loop", softLogout: hint)
+            }
+        } else {
+            RelayLog.sync.error(
+                "Sync loop stopped: \(error.localizedDescription, privacy: .private)")
+            if syncState == .running {
+                syncState = .error(error.localizedDescription)
+                syncStats.recordError(error.localizedDescription)
+                recordActivity("Sync loop stopped")
             }
         }
     }
 
+    /// A dead sync stream can finish without throwing; probe before
+    /// treating it as a remote sign-out, or restart a stalled connection.
     private func checkSyncLiveness() async {
-        guard !syncStopRequested, !remoteSignOutNoticed,
+        guard !syncController.stopRequested, !remoteSignOutNoticed,
             isNetworkConnected, didFinishStartupSync,
             let client, case .loggedIn = authState,
             syncState == .running
         else { return }
-        guard !isRestartingSync else { return }
-        let status = usingSlidingSync ? client.slidingSyncStatus : client.syncStatus
+        guard !syncController.isRestarting else { return }
+        let status = syncController.usingSlidingSync ? client.slidingSyncStatus : client.syncStatus
         guard case .idle = status else {
-            if syncStats.isStalled(restartedAt: lastSyncRestartAt) {
+            if syncStats.isStalled(restartedAt: syncController.lastRestartAt) {
                 await restartSync(reason: "no sync response")
             }
             return
@@ -3013,7 +2557,6 @@ final class RelayClient {
             _ = try await client.auth.whoAmI()
             RelayLog.sync.warning("Sync loop ended with a live token; restarting")
             recordActivity("Sync loop restarted")
-            syncStopRequested = false
             startSyncLoop()
         } catch {
             if Self.isSessionInvalidation(error) {
@@ -3022,7 +2565,6 @@ final class RelayClient {
             } else {
                 RelayLog.sync.warning(
                     "Sync liveness probe failed, restarting loop: \(error.localizedDescription, privacy: .private)")
-                syncStopRequested = false
                 startSyncLoop()
             }
         }
@@ -3118,8 +2660,7 @@ final class RelayClient {
     private func startSessionServices() {
         startNetworkMonitor()
         startWakeObserver()
-        startVerificationMonitor()
-        startSecretsMonitor()
+        startVerificationMonitors()
         startNotificationMonitor()
         startShareRoomCacheWatcher()
         didFinishStartupSync = true
@@ -3136,7 +2677,7 @@ final class RelayClient {
         await client.transport.setTokenRefresher { [weak self, weak client] in
             guard let client else { return .rejected }
             let starting = await client.session.credentials
-            let startingFingerprint = await Self.fingerprint(of: starting.refreshToken)
+            let startingFingerprint = await RelaySessionPersistence.fingerprint(of: starting.refreshToken)
             RelayLog.session.debug(
                 "Reactive token refresh starting refreshToken=\(startingFingerprint, privacy: .public)")
             do {
@@ -3146,7 +2687,7 @@ final class RelayClient {
                 }
             } catch {
                 let rejected = await client.session.credentials
-                let rejectedFingerprint = await Self.fingerprint(of: rejected.refreshToken)
+                let rejectedFingerprint = await RelaySessionPersistence.fingerprint(of: rejected.refreshToken)
                 RelayLog.session.warning(
                     "Automatic session token refresh failed refreshToken=\(rejectedFingerprint, privacy: .public): \(error.localizedDescription, privacy: .private)")
                 // A rejected refresh token is dead server-side: report it so
@@ -3162,7 +2703,7 @@ final class RelayClient {
     private func persistRefreshedSession(
         for client: MatrixClient, generation: UUID
     ) async {
-        guard sessionPersistenceGeneration == generation else { return }
+        guard sessionPersistence.generation == generation else { return }
         await persistSessionLoudly(
             for: client, context: "token refresh", generation: generation)
     }
@@ -3193,10 +2734,8 @@ final class RelayClient {
     private func applySyncModePreference() {
         guard let client, didFinishStartupSync, isNetworkConnected else { return }
         let wantSliding = isSlidingSyncEnabled && client.canUseSlidingSync
-        guard wantSliding != usingSlidingSync else { return }
-        syncStopRequested = true
-        syncTask?.cancel()
-        syncTask = nil
+        guard wantSliding != syncController.usingSlidingSync else { return }
+        syncController.cancelLoop(stopRequested: true)
         RelayLog.sync.info(
             "\(wantSliding ? "Switching to sliding sync" : "Switching to classic sync", privacy: .public)")
         Task {
@@ -3240,7 +2779,7 @@ final class RelayClient {
         guard let client else { return }
         let starting = await client.session.credentials
         RelayLog.session.debug(
-            "Scheduled token refresh starting refreshToken=\(Self.fingerprint(of: starting.refreshToken), privacy: .public)")
+            "Scheduled token refresh starting refreshToken=\(RelaySessionPersistence.fingerprint(of: starting.refreshToken), privacy: .public)")
         do {
             try await client.auth.refresh()
             await persistSessionLoudly(for: client, context: "token refresh")
@@ -3248,7 +2787,7 @@ final class RelayClient {
         } catch {
             let rejected = await client.session.credentials
             RelayLog.session.warning(
-                "Session token refresh failed refreshToken=\(Self.fingerprint(of: rejected.refreshToken), privacy: .public): \(error.localizedDescription, privacy: .private)")
+                "Session token refresh failed refreshToken=\(RelaySessionPersistence.fingerprint(of: rejected.refreshToken), privacy: .public): \(error.localizedDescription, privacy: .private)")
             recordActivity("Session token refresh failed")
             if Self.isSessionInvalidation(error) {
                 // The refresh token is dead; the access token may still
@@ -3258,61 +2797,29 @@ final class RelayClient {
         }
     }
 
-    private func startVerificationMonitor() {
-        guard let client, verificationTask == nil else { return }
-        verificationTask = Task {
-            let stream = await client.verifications.events()
-            for await event in stream {
-                switch event {
-                case .requestReceived(let request):
-                    RelayLog.session.info(
-                        "Verification request received from \(request.sender.value, privacy: .private(mask: .hash)) device \(request.deviceId, privacy: .private(mask: .hash))")
-                    recordActivity("Verification request received")
-                    pendingVerificationRequest = IncomingVerification(
-                        flowId: request.transactionId,
-                        deviceId: request.deviceId,
-                        senderId: request.sender.value)
-                case .sessionFinished:
-                    recordActivity("Verification completed")
-                    await refreshVerificationState()
-                case .sasReady:
-                    break
-                case .failed(let transactionId, let message):
-                    RelayLog.session.error(
-                        "Verification failed \(transactionId, privacy: .private(mask: .hash)): \(message, privacy: .private)")
-                    recordActivity("Verification failed")
-                }
-            }
-        }
-    }
-
-    /// Watch for cross-signing secret completion (the peer approved key
-    /// sharing after a secret-less self-verification) and heal the
-    /// copied verification state so the banner clears live.
-    private func startSecretsMonitor() {
-        guard let client, secretsTask == nil else { return }
-        secretsTask = Task {
-            let stream = await client.secrets.events()
-            for await _ in stream {
-                RelayLog.session.info(
-                    "Cross-signing secrets received: refreshing verification state")
-                recordActivity("Cross-signing secrets received")
-                await refreshVerificationState()
-            }
-        }
+    private func startVerificationMonitors() {
+        guard let verificationService else { return }
+        verificationService.startMonitors(
+            onRequest: { [weak self, weak verificationService] request in
+                guard let self, let verificationService,
+                      self.verificationService === verificationService else { return }
+                self.pendingVerificationRequest = request
+            },
+            onActivity: { [weak self, weak verificationService] activity in
+                guard let self, let verificationService,
+                      self.verificationService === verificationService else { return }
+                self.recordActivity(activity)
+            },
+            onVerificationChanged: { [weak self, weak verificationService] in
+                guard let self, let verificationService,
+                      self.verificationService === verificationService else { return }
+                await self.refreshVerificationState()
+            })
     }
 
     /// Subscribe to room-message notifications. Ends on cancellation.
     func notificationEvents() -> AsyncStream<RoomMessageNotification> {
-        let (stream, continuation) = AsyncStream<RoomMessageNotification>.makeStream()
-        notificationContinuations.append(continuation)
-        return stream
-    }
-
-    private func notifyMessage(_ notification: RoomMessageNotification) {
-        for continuation in notificationContinuations {
-            continuation.yield(notification)
-        }
+        notificationDelivery.events()
     }
 
     /// Watch live sync deltas and fan out per-message notifications.
@@ -3369,42 +2876,10 @@ final class RelayClient {
         await updateTyping(from: delta)
         guard let client, let myId = client.userId else { return }
         logMembershipTransitions(delta)
-        for (roomId, joined) in delta.joined where !joined.timeline.isEmpty {
-            guard let room = storedRoom(roomId) else { continue }
-            for event in joined.timeline {
-                if let liveEventIds = delta.liveEventIds,
-                    !liveEventIds[roomId, default: []].contains(event.eventId) {
-                    continue
-                }
-                if event.type == "m.room.encrypted" { continue }
-                guard event.type == EventType.roomMessage.rawValue,
-                      !event.isRedacted,
-                      event.sender != myId,
-                      let content = event.messageContent,
-                      !content.body.isEmpty,
-                       content.relatesTo?.relType != .replacement,
-                       (delta.liveEventIds != nil ||
-                        event.originServerTs > lastNotifiedEventTimestamp[roomId.value, default: 0]),
-                       !notifiedEventIds.contains(event.eventId.value)
-                else { continue }
-                let mode = await effectiveNotificationMode(for: room)
-                guard mode != .mute else { continue }
-                let mention = isMention(
-                    body: content.body, mentions: content.mentions, myId: myId)
-                if mode == .mentionsAndKeywordsOnly, !mention { continue }
-                notifiedEventIds.insert(event.eventId.value)
-                lastNotifiedEventTimestamp[roomId.value] = max(
-                    lastNotifiedEventTimestamp[roomId.value, default: 0], event.originServerTs)
-                notifyMessage(RoomMessageNotification(
-                    eventId: event.eventId.value,
-                    roomId: roomId.value,
-                    roomName: room.displayName,
-                    authorName: room.memberDetails[event.sender]?.displayname,
-                    body: content.body,
-                    isMention: mention,
-                    isDirect: room.isDirect))
-            }
-        }
+        await notificationDelivery.process(
+            delta, localUser: myId, keywords: notificationKeywords,
+            roomForId: { self.storedRoom($0) },
+            effectiveMode: { await self.effectiveNotificationMode(for: $0) })
     }
 
     /// Refresh typing state from a delta's ephemeral events, reporting
@@ -3476,22 +2951,7 @@ final class RelayClient {
         storedRoom(roomId)?.displayName ?? roomId.value
     }
 
-    /// Whether a message body mentions the local user: an explicit
-    /// `m.mentions` entry (user or `@room`), the body naming the user ID,
-    /// or a highlight-keyword match.
-    private func isMention(body: String, mentions: Mentions?, myId: UserId) -> Bool {
-        if let mentions {
-            if mentions.room == true { return true }
-            if let userIds = mentions.userIds, userIds.contains(myId) { return true }
-        }
-        if body.localizedStandardContains(myId.value) { return true }
-        for keyword in notificationKeywords where !keyword.isEmpty {
-            if body.localizedStandardContains(keyword) { return true }
-        }
-        return false
-    }
-
-    /// Stop MatrixKit's own sync loops. Cancelling `syncTask` alone does
+    /// Stop MatrixKit's own sync loops. Cancelling the owning task alone does
     /// not: it only awaits the call that spawns them.
     private func stopSDKSync() async {
         guard let client else { return }
@@ -3500,18 +2960,9 @@ final class RelayClient {
     }
 
     private func stopTasks() {
-        syncStopRequested = true
-        syncTask?.cancel()
-        syncTask = nil
-        syncWatchTask?.cancel()
-        syncWatchTask = nil
-        roomRebuildTask?.cancel()
-        roomRebuildTask = nil
-        roomRebuildRequested = false
-        verificationTask?.cancel()
-        verificationTask = nil
-        secretsTask?.cancel()
-        secretsTask = nil
+        syncController.stop()
+        roomStore.stopRebuild()
+        verificationService?.stop()
         notificationTask?.cancel()
         notificationTask = nil
         refreshTask?.cancel()
@@ -3523,12 +2974,6 @@ final class RelayClient {
         retentionTask?.cancel()
         retentionTask = nil
         keyFetch.stopAll()
-        monitor?.cancel()
-        monitor = nil
-        wakeTask?.cancel()
-        wakeTask = nil
-        syncRestartTask?.cancel()
-        syncRestartTask = nil
     }
 
     // MARK: - Activity
@@ -3564,57 +3009,40 @@ final class RelayClient {
     }
 
     private func startNetworkMonitor() {
-        guard monitor == nil else { return }
-        let monitor = NWPathMonitor()
-        self.monitor = monitor
-        monitor.pathUpdateHandler = { [weak self] path in
-            Task { @MainActor in
-                guard let self else { return }
-                let connected = path.status == .satisfied
-                let interfaces = path.availableInterfaces.map(\.name)
-                let interfacesChanged = self.lastPathInterfaces.map { $0 != interfaces } ?? false
-                self.lastPathInterfaces = interfaces
-                self.isNetworkConnected = connected
-                if !connected {
-                    RelayLog.sync.warning("Connectivity lost")
-                    self.recordActivity("Connectivity lost")
-                    if self.syncState == .running || self.syncState == .syncing {
-                        self.syncState = .offline
-                    }
-                    self.syncTask?.cancel()
-                    self.syncTask = nil
-                } else {
-                    if self.syncState == .offline {
-                        RelayLog.sync.info("Connectivity restored")
-                        self.recordActivity("Connectivity restored")
-                        self.syncState = .running
-                        self.scheduleSyncRestart(reason: "connectivity restored")
-                    } else if interfacesChanged {
-                        RelayLog.sync.info("Network interfaces changed")
-                        self.recordActivity("Network changed")
-                        self.scheduleSyncRestart(reason: "network changed")
-                    }
-                    self.startSyncIfNeeded()
+        syncController.startNetworkMonitor { [weak self] connected, interfacesChanged in
+            guard let self else { return }
+            isNetworkConnected = connected
+            if !connected {
+                RelayLog.sync.warning("Connectivity lost")
+                recordActivity("Connectivity lost")
+                if syncState == .running || syncState == .syncing {
+                    syncState = .offline
                 }
+                syncController.cancelLoop()
+            } else {
+                if syncState == .offline {
+                    RelayLog.sync.info("Connectivity restored")
+                    recordActivity("Connectivity restored")
+                    syncState = .running
+                    scheduleSyncRestart(reason: "connectivity restored")
+                } else if interfacesChanged {
+                    RelayLog.sync.info("Network interfaces changed")
+                    recordActivity("Network changed")
+                    scheduleSyncRestart(reason: "network changed")
+                }
+                startSyncIfNeeded()
             }
         }
-        monitor.start(queue: .global(qos: .background))
     }
 
     private func startWakeObserver() {
-        guard wakeTask == nil else { return }
-        wakeTask = Task {
-            let wakes = NSWorkspace.shared.notificationCenter.notifications(
-                named: NSWorkspace.didWakeNotification)
-            for await _ in wakes {
-                RelayLog.sync.info("System woke")
-                recordActivity("System woke")
-                scheduleSyncRestart(reason: "system wake")
-                // The keychain may have just become writable again
-                // (it locks with the screen); land any pending
-                // session persist.
-                _ = await retryPendingSessionPersist()
-            }
+        syncController.startWakeObserver { [weak self] in
+            guard let self else { return }
+            RelayLog.sync.info("System woke")
+            recordActivity("System woke")
+            scheduleSyncRestart(reason: "system wake")
+            // The keychain may have just become writable again.
+            _ = await retryPendingSessionPersist()
         }
     }
 
@@ -3623,11 +3051,8 @@ final class RelayClient {
     /// network is still coming up; restarting on the first event would
     /// dial connections that die when the path settles.
     private func scheduleSyncRestart(reason: String) {
-        syncRestartTask?.cancel()
-        syncRestartTask = Task {
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled else { return }
-            await restartSync(reason: reason)
+        syncController.scheduleRestart(reason: reason) { [weak self] reason in
+            await self?.restartSync(reason: reason)
         }
     }
 
@@ -3636,28 +3061,18 @@ final class RelayClient {
     /// out, stalling long-polls and sends alike. The SDK resumes from
     /// its stored cursor.
     private func restartSync(reason: String) async {
-        guard let client, !isRestartingSync, !syncStopRequested, !remoteSignOutNoticed,
+        guard let client, !syncController.stopRequested, !remoteSignOutNoticed,
             isNetworkConnected, didFinishStartupSync
         else { return }
-        isRestartingSync = true
-        defer { isRestartingSync = false }
+        guard syncController.beginRestart() else { return }
+        defer { syncController.finishRestart() }
         RelayLog.sync.info("Restarting sync: \(reason, privacy: .public)")
         recordActivity("Sync restarted")
-        syncTask?.cancel()
-        syncTask = nil
+        syncController.cancelLoop()
         await stopSDKSync()
         await client.transport.resetConnections()
-        lastSyncRestartAt = Date()
+        syncController.markRestarted()
         startSyncLoop()
-    }
-
-    private func homeserverURL(_ homeserver: String) throws -> URL {
-        let trimmed = homeserver.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefixed = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        guard let url = URL(string: prefixed) else {
-            throw RelayError.oauthInvalidURL
-        }
-        return url
     }
 
     /// Persist the session, logging loudly on failure. A rotation that
@@ -3670,7 +3085,7 @@ final class RelayClient {
         for client: MatrixClient, context: String, generation: UUID? = nil
     ) async -> Bool {
         do {
-            try await persistSession(for: client, generation: generation)
+            try await sessionPersistence.persist(for: client, generation: generation)
             isSessionPersistPending = false
             return true
         } catch is CancellationError {
@@ -3699,7 +3114,7 @@ final class RelayClient {
         // just-deleted) session back over the keychain.
         return await persistSessionLoudly(
             for: client, context: "persist retry",
-            generation: sessionPersistenceGeneration)
+            generation: sessionPersistence.generation)
     }
 
     /// Keep retrying a failed session persist on a fixed cadence until
@@ -3720,64 +3135,6 @@ final class RelayClient {
         }
     }
 
-    /// Write the session to the keychain. Saves run one at a time and
-    /// each reads its credentials only once the previous save has
-    /// finished, so concurrent rotations can never leave an older
-    /// token pair as the last write.
-    private func persistSession(
-        for client: MatrixClient, generation: UUID? = nil
-    ) async throws {
-        let previous = lastPersist
-        let save = Task { @MainActor in
-            _ = try? await previous?.value
-            try await self.writeSession(for: client, generation: generation)
-        }
-        lastPersist = save
-        try await save.value
-    }
-
-    private func writeSession(
-        for client: MatrixClient, generation: UUID?
-    ) async throws {
-        guard
-            let userId = client.userId?.value,
-            let deviceId = client.deviceId?.value
-        else {
-            throw RelayError.notLoggedIn
-        }
-        let credentials = await client.session.credentials
-        guard let accessToken = credentials.accessToken.nilIfEmpty else {
-            throw RelayError.notLoggedIn
-        }
-        let stored = StoredSession(
-            homeserver: client.homeserver.absoluteString,
-            userId: userId,
-            deviceId: deviceId,
-            accessToken: accessToken,
-            refreshToken: credentials.refreshToken,
-            oidcClientId: credentials.oidcClientId,
-            oidcTokenEndpoint: credentials.oidcTokenEndpoint,
-            expiresAt: credentials.expiresAt)
-        let data = try JSONEncoder().encode(stored)
-        if let generation, generation != sessionPersistenceGeneration {
-            throw CancellationError()
-        }
-        try await keychain.save(
-            data,
-            for: KeyStoreKey(
-                service: Self.sessionService, account: Self.sessionAccount))
-        RelayLog.session.debug(
-            "Session persisted refreshToken=\(Self.fingerprint(of: credentials.refreshToken), privacy: .public)")
-    }
-
-    /// Short, non-reversible tag identifying a token in logs, so a
-    /// rotation can be traced without exposing the secret.
-    private static func fingerprint(of token: String?) -> String {
-        guard let token else { return "none" }
-        return SHA256.hash(data: Data(token.utf8)).prefix(4)
-            .map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }.joined()
-    }
-
     // MARK: - Normalized store
 
     /// Open (creating) the per-user normalized store and wire it into
@@ -3786,40 +3143,12 @@ final class RelayClient {
     /// space/search enrichment reads from it. The stored sync cursor
     /// makes the first sync incremental on relaunch.
     private func openStore(for client: MatrixClient) async {
-        guard let userId = client.userId,
-              let file = MatrixStore.databaseURL(for: userId),
-              let container = try? MatrixStore.makeContainer(at: file)
-        else {
-            RelayLog.store.error("Normalized store unavailable; running without persistence")
-            return
+        if await roomStore.open(for: client, isCurrent: { [weak self, weak client] in
+            guard let self, let client else { return false }
+            return self.client === client
+        }) {
+            await typingTracker.setLocalUser(client.userId)
         }
-        let writer = MatrixStoreWriter(modelContainer: container)
-        do {
-            try await writer.setLocalUser(userId)
-        } catch {
-            RelayLog.store.warning(
-                "Store local-user setup failed: \(error.localizedDescription, privacy: .private)")
-        }
-        storeContainer = container
-        storeWriter = writer
-        let reader = MatrixStoreReader(modelContainer: container, localUser: userId)
-        storeReader = reader
-        timelinePayloadReader = TimelinePayloadReader(reader: reader)
-        roomIndex =  RoomIndexBuilder(container: container, localUser: userId)
-        messageSender =  MessageSender(
-            messages: client.messages, media: client.media,
-            rooms: client.rooms, roomState: client.roomState,
-            accountData: client.accountData, roomCrypto: client.roomCrypto,
-            writer: writer, reader: reader,
-            localUser: userId, ownDeviceId: client.deviceId)
-        await typingTracker.setLocalUser(userId)
-        // Wired synchronously: the initial sync that follows must fold
-        // through the writer, or its delta is never persisted.
-        await client.addDeltaSink(writer)
-        client.setMarkerHealer(writer)
-        client.setCiphertextStore(writer)
-        await client.setRoomStateProvider(
-            NormalizedRoomStateProvider(modelContainer: container, writer: writer))
     }
 
     /// Schedule a background rebuild of the room snapshots. Called
@@ -3832,43 +3161,27 @@ final class RelayClient {
     /// current (e.g. before computing notification modes) can await it.
     @discardableResult
     private func scheduleRoomCacheRebuild() -> Task<Void, Never> {
-        guard roomIndex != nil else {
+        guard roomStore.container != nil else {
             cachedRooms = []
             pendingJoinedRooms = [:]
             syncJoinedRoomIds = []
             cachedInvitedRooms = []
             return Task {}
         }
-        if let roomRebuildTask {
-            roomRebuildRequested = true
-            return roomRebuildTask
+        return roomStore.scheduleRebuild { [weak self] joined, invited, children in
+            guard let self else { return }
+            let joinedRoomIds = Set(joined.map(\.id))
+            let syncedPendingIds = syncJoinedRoomIds.intersection(joinedRoomIds)
+            for roomId in syncedPendingIds {
+                pendingJoinedRooms[roomId] = nil
+            }
+            syncJoinedRoomIds.subtract(syncedPendingIds)
+            cachedRooms = joined.sorted {
+                Self.latestTimestamp(of: $0) > Self.latestTimestamp(of: $1)
+            }
+            cachedInvitedRooms = invited.sorted { $0.displayName < $1.displayName }
+            spaceChildIds = children
         }
-        let task = Task {
-            repeat {
-                roomRebuildRequested = false
-                if let index = roomIndex {
-                    let result = await index.rebuild()
-                    let joinedRoomIds = Set(result.joined.map(\.id))
-                    let syncedPendingIds = syncJoinedRoomIds.intersection(joinedRoomIds)
-                    for roomId in syncedPendingIds {
-                        pendingJoinedRooms[roomId] = nil
-                    }
-                    syncJoinedRoomIds.subtract(syncedPendingIds)
-                    // Sorting value snapshots is main-thread-cheap; the
-                    // store I/O and decoding already happened off-thread.
-                    cachedRooms = result.joined.sorted {
-                        Self.latestTimestamp(of: $0) > Self.latestTimestamp(of: $1)
-                    }
-                    cachedInvitedRooms = result.invited.sorted {
-                        $0.displayName < $1.displayName
-                    }
-                    spaceChildIds = result.spaceChildren
-                }
-            } while roomRebuildRequested && !Task.isCancelled
-            roomRebuildTask = nil
-        }
-        roomRebuildTask = task
-        return task
     }
 
     /// All room/space IDs contained in a space, transitively. Feeds
@@ -3894,8 +3207,7 @@ final class RelayClient {
             of: spaceId, children: spaceChildIds, rootedIn: roots)
     }
 
-    /// Map one store row to its room snapshot. Pure (over the row and
-    /// its related rows) so the column mapping stays unit-tested.
+    /// Preserve the room-mapping API used by callers and tests.
     static nonisolated func relayRoom(
         row: SDRoom,
         members: [SDRoomMember],
@@ -3904,57 +3216,10 @@ final class RelayClient {
         newestMessage: MessageEvent? = nil,
         localUser: UserId? = nil
     ) -> RelayRoom {
-        var room = RelayRoom(
-            roomId: RoomId(unchecked: row.roomId),
-            displayName: row.roomId,
-            membership: Membership(rawValue: row.membership) ?? .join,
-            // Effective (client-estimated) unread, matching the old
-            // live `unreadCount` semantics: the raw server count
-            // alone undercounts (e.g. zeroed by a stale receipt).
-            unreadCount: row.effectiveUnread,
-            highlightCount: row.highlight,
-            effectiveUnread: row.effectiveUnread,
-            localUserId: localUser)
-        room.name = row.name
-        room.topic = row.topic
-        room.avatarURL = row.avatarURL.flatMap { try? MXCURI($0) }
-        room.canonicalAlias = row.canonicalAlias
-        room.roomVersion = row.roomVersion
-        room.firstUnreadEventId = row.firstUnreadEventId.map { EventId(unchecked: $0) }
-        room.prevBatch = row.prevBatch.map { BatchToken($0) }
-        room.fullyReadEventId = row.fullyRead.map { EventId(unchecked: $0) }
-        room.isSpace = row.isSpace
-        room.isFavourite = row.isFavourite
-        room.isEncrypted = row.isEncrypted
-        room.isDirect = row.isDirect
-        room.successorRoomId = row.successorRoomId
-        room.inviterId = row.inviterId.map { UserId(unchecked: $0) }
-        room.parentSpaceIds = parentSpaceIds
-        room.memberDetails = Dictionary(
-            uniqueKeysWithValues: members.map {
-                (UserId(unchecked: $0.userId), MemberContent(
-                    membership: Membership(rawValue: $0.membership) ?? .join,
-                    displayname: $0.displayname,
-                    avatarUrl: $0.avatarUrl,
-                    reason: $0.reason,
-                    isDirect: $0.isDirect))
-            })
-        room.memberCount = members.count
-        room.displayName = MatrixStoreReader.displayName(
-            room: row, members: members, localUser: localUser?.value)
-        // Pinned IDs and alt aliases are JSON blobs on the row.
-        let decoder = JSONDecoder()
-        if let data = row.pinnedEventIds,
-           let ids = try? decoder.decode([String].self, from: data) {
-            room.pinnedEventIds = ids
-        }
-        if let data = row.altAliases,
-           let aliases = try? decoder.decode([String].self, from: data) {
-            room.altAliases = aliases
-        }
-        room.newestEventId = newestEventId
-        room.latestMessage = newestMessage
-        return room
+        RoomIndexBuilder.relayRoom(
+            row: row, members: members, parentSpaceIds: parentSpaceIds,
+            newestEventId: newestEventId, newestMessage: newestMessage,
+            localUser: localUser)
     }
 
     /// Sort key for the room list: latest message timestamp, else the
@@ -3975,15 +3240,13 @@ final class RelayClient {
         if let cached = storedRoom(roomId) {
             return cached.memberDetails
         }
-        guard let roomIndex else { return [:] }
-        return await roomIndex.memberMap(roomId: roomId.value)
+        return await roomStore.memberMap(roomId: roomId)
     }
 
     /// Member details and roles from the normalized store, built by the
     /// room-index actor rather than on the main actor.
     func roomMemberDetails(roomId: RoomId) async -> [RoomMemberDetails] {
-        guard let roomIndex else { return [] }
-        return await roomIndex.memberDetails(roomId: roomId.value)
+        return await roomStore.memberDetails(roomId: roomId)
     }
 
     /// Refresh the full member list into the normalized store
@@ -4009,8 +3272,7 @@ final class RelayClient {
     /// Live-window payload for a room, fetched independently of the
     /// room-list snapshot rebuild.
     func timelinePayload(roomId: RoomId, limit: Int) async -> TimelinePayload {
-        guard let timelinePayloadReader else { return .empty }
-        return await timelinePayloadReader.timelinePayload(roomId: roomId, limit: limit)
+        await roomStore.timelinePayload(roomId: roomId, limit: limit)
     }
 
     /// Store-backed payload centered on one anchor event. Returns nil when the
@@ -4021,8 +3283,7 @@ final class RelayClient {
         olderLimit: Int,
         newerLimit: Int
     ) async -> TimelinePayload? {
-        guard let timelinePayloadReader else { return nil }
-        return await timelinePayloadReader.timelinePayloadAround(
+        await roomStore.timelinePayloadAround(
             roomId: roomId,
             anchorEventId: anchorEventId,
             olderLimit: olderLimit,
@@ -4063,8 +3324,7 @@ final class RelayClient {
     func markerSummary(roomId: RoomId) async -> (
         firstUnreadEventId: String?, prevBatch: String?, historyGapEventId: String?
     ) {
-        guard let timelinePayloadReader else { return (nil, nil, nil) }
-        return await timelinePayloadReader.markerSummary(roomId: roomId)
+        await roomStore.markerSummary(roomId: roomId)
     }
 
     /// Heal a missing room avatar with a direct state fetch, adopting
@@ -4084,21 +3344,12 @@ final class RelayClient {
 
     /// Clear the store and cached rooms, staying logged in. The next
     /// sync rebuilds everything from scratch.
-    private func resetStore() async {
-        guard let userId = client?.userId,
-              let file = MatrixStore.databaseURL(for: userId)
-        else { return }
-        MatrixStore.removeStoreFiles(file: file)
-        roomRebuildTask?.cancel()
-        roomRebuildTask = nil
-        roomRebuildRequested = false
-        roomIndex = nil
-        timelinePayloadReader = nil
-        messageSender = nil
+    private func resetStore(for client: MatrixClient) async {
+        guard let userId = client.userId,
+               MatrixStore.databaseURL(for: userId) != nil else { return }
+        roomStore.reset(userId: userId)
         await typingTracker.setLocalUser(nil)
-        storeContainer = nil
-        storeWriter = nil
-        storeReader = nil
+        guard self.client === client else { return }
         imagePackRefreshedRooms = []
         cachedRooms = []
         pendingJoinedRooms = [:]
@@ -4126,8 +3377,4 @@ final class RelayClient {
         await client.olm.flushCryptoState()
         await client.roomCrypto.flushCryptoState()
     }
-}
-
-private extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
