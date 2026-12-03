@@ -166,7 +166,12 @@ struct TimelineInspectorView: View {
         }
         .onChange(of: client.roomRevisions[roomId]) { _, _ in
             scheduleMemberRefresh()
-            // Slot changes arrive through sync, from any client.
+        }
+        // Slot and permission changes arrive through sync, from any client.
+        .onChange(of: client.callStateRevisions[roomId]) { _, _ in
+            Task { await viewModel.refreshCallSetting() }
+        }
+        .onChange(of: client.rtcSupportRevision) { _, _ in
             Task { await viewModel.refreshCallSetting() }
         }
         .onAppear {

@@ -391,6 +391,14 @@ final class RelayClient {
     /// traffic. Observed separately from `roomRevisions` so typing
     /// storms don't trigger full timeline re-renders.
     var typingRevisions: [String: UInt64] = [:]
+    /// Per-room revision counters for what call availability depends on:
+    /// the room's `m.rtc.slot`, power levels, encryption, the user's
+    /// membership, and call memberships. The Call button and the
+    /// inspector's Calls setting observe this rather than `roomRevisions`,
+    /// so messages and receipts don't re-evaluate calls.
+    var callStateRevisions: [String: UInt64] = [:]
+    /// Bumped when the homeserver's MatrixRTC support verdict changes.
+    var rtcSupportRevision: UInt64 = 0
     /// Secret storage for the session blob and crypto material.
     /// Injected so tests can substitute an ephemeral store: the
     /// default live keychain is shared with the running app, and a
@@ -627,6 +635,7 @@ final class RelayClient {
         cachedInvitedRooms = []
         roomRevisions = [:]
         typingRevisions = [:]
+        callStateRevisions = [:]
         pendingJoinedRoomHistoryBackfills = []
         for task in joinedRoomHistoryBackfillTasks.values {
             task.cancel()
@@ -1607,6 +1616,7 @@ final class RelayClient {
             roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
         // Wake views that read the slot (Call button, inspector) now.
         bumpRevision(matrixRoomId)
+        bumpCallState(matrixRoomId)
     }
 
     /// Turn calls off in `roomId` (see `RelayCallService.closeCallSlot`).
@@ -1618,6 +1628,7 @@ final class RelayClient {
             roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
         // Wake views that read the slot (Call button, inspector) now.
         bumpRevision(matrixRoomId)
+        bumpCallState(matrixRoomId)
     }
 
     /// Whether calls are on in `roomId` and whether the local user may
@@ -2441,6 +2452,10 @@ final class RelayClient {
     /// Bump one room's revision so its timeline refreshes. Used after
     /// local-only store mutations (e.g. read markers) that change
     /// rendered state without a sync delta to announce them.
+    private func bumpCallState(_ roomId: RoomId) {
+        callStateRevisions[roomId.value, default: 0] += 1
+    }
+
     func bumpRevision(_ roomId: RoomId) {
         roomRevisions[roomId.value, default: 0] += 1
     }
@@ -2452,7 +2467,9 @@ final class RelayClient {
         self.client = client
         verificationService = RelayVerificationService(client: client)
         roomOperations = RelayRoomOperations(client: client)
-        callService = RelayCallService(client: client)
+        callService = RelayCallService(client: client, onSupportChange: { [weak self] in
+            self?.rtcSupportRevision += 1
+        })
         authState = .loggedIn(userId: userId)
         remoteSignOutNoticed = false
         resetActivityState()
@@ -2914,6 +2931,15 @@ final class RelayClient {
         defer { syncSignposter.endInterval("handleSyncDelta", state) }
         syncStats.record(delta: delta)
         callService?.refreshActiveCall(changedRooms: delta.joined.keys)
+        let ownUserId = client?.userId
+        for (roomId, joined) in delta.joined
+        where RelayCallService.touchesCallState(joined, userId: ownUserId) {
+            bumpCallState(roomId)
+        }
+        for roomId in Array(delta.invited.keys) + Array(delta.left.keys) {
+            bumpCallState(roomId)
+        }
+        callService?.refreshStaleSupport()
         // The writer's change stream refreshes room snapshots; revisions
         // wake timelines independently of that work.
         for roomId in delta.joined.keys {
@@ -3444,6 +3470,7 @@ final class RelayClient {
         cachedInvitedRooms = []
         roomRevisions = [:]
         typingRevisions = [:]
+        callStateRevisions = [:]
         spaceChildIds = [:]
     }
 

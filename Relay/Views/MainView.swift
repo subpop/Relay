@@ -726,11 +726,12 @@ struct MainView: View {
         }
     }
 
-    /// Re-check availability when the room changes or its state updates
-    /// (a slot opened or closed through sync bumps the revision).
+    /// Re-check availability when the room changes, when something calls
+    /// depend on changes in it (slot, power levels, encryption, membership,
+    /// call members), or when the server's call support changes.
     private var callAvailabilityKey: String? {
         guard let id = currentRoom?.roomId.value else { return nil }
-        return "\(id)#\(client.roomRevisions[id] ?? 0)"
+        return "\(id)#\(client.callStateRevisions[id] ?? 0)#\(client.rtcSupportRevision)"
     }
 
     private func requestCall(

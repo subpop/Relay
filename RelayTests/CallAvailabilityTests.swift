@@ -65,6 +65,43 @@ struct CallAvailabilityTests {
         #expect(!RelayCallService.supportIsFresh(nil, now: .now))
     }
 
+    nonisolated static func event(_ type: String, stateKey: String? = nil) -> MessageEvent {
+        MessageEvent(
+            type: type, eventId: EventId(unchecked: "$e"), sender: UserId(unchecked: "@a:x"),
+            stateKey: stateKey, originServerTs: 0, content: [:])
+    }
+
+    /// Timeline events, state events, and whether the delta counts as a
+    /// change to what calls depend on.
+    nonisolated static let callStateCases: [([MessageEvent], [MessageEvent], Bool)] = [
+        ([event("m.room.message")], [], false),
+        ([event("m.reaction")], [], false),
+        ([event("m.room.member", stateKey: "@other:x")], [], false),
+        ([], [event("m.room.name", stateKey: "")], false),
+        ([event("m.rtc.member")], [], true),
+        ([event("m.rtc.slot", stateKey: "m.call#room")], [], true),
+        ([], [event("m.room.power_levels", stateKey: "")], true),
+        ([], [event("m.room.encryption", stateKey: "")], true),
+        ([], [event("m.room.member", stateKey: "@me:x")], true),
+    ]
+
+    @Test(arguments: callStateCases)
+    func onlyCallInputsCountAsCallStateChanges(
+        timeline: [MessageEvent], state: [MessageEvent], expected: Bool
+    ) {
+        let delta = JoinedRoomDelta(timeline: timeline, state: state)
+        #expect(RelayCallService.touchesCallState(delta, userId: UserId(unchecked: "@me:x")) == expected)
+    }
+
+    @Test func stickyMembershipsAndGapsCountAsCallStateChanges() {
+        let me = UserId(unchecked: "@me:x")
+        #expect(RelayCallService.touchesCallState(
+            JoinedRoomDelta(sticky: [Self.event("m.rtc.member")]), userId: me))
+        // A gap may have skipped state events.
+        #expect(RelayCallService.touchesCallState(JoinedRoomDelta(timelineLimited: true), userId: me))
+        #expect(!RelayCallService.touchesCallState(JoinedRoomDelta(), userId: me))
+    }
+
     @Test func slotStoreAdoptsWithoutOverridingSync() async throws {
         let container = try MatrixStore.makeInMemory()
         let store = RelayRTCSlotStore(

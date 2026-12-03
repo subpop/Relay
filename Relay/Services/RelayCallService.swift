@@ -40,9 +40,12 @@ final class RelayCallService {
     /// The support check in flight, shared so concurrent availability
     /// checks issue one `/versions` + capabilities pair, not one each.
     private var supportCheck: Task<Bool, Never>?
+    /// Called when the server-support verdict changes.
+    private let onSupportChange: @MainActor () -> Void
 
-    init(client: MatrixClient) {
+    init(client: MatrixClient, onSupportChange: @escaping @MainActor () -> Void) {
         self.client = client
+        self.onSupportChange = onSupportChange
     }
 
     /// Start reading slots from the session's store.
@@ -205,10 +208,40 @@ final class RelayCallService {
         // `stop()` during the check cleared the shared task; don't record
         // a verdict for a session that has ended.
         if supportCheck == check {
+            if let previous = support, previous.supported != supported {
+                onSupportChange()
+            }
             support = (supported, .now)
             supportCheck = nil
         }
         return supported
+    }
+
+    /// Refresh a stale support verdict in the background, so a homeserver
+    /// that gains or loses MatrixRTC while Relay runs is noticed without
+    /// views polling. Only once something has asked for the verdict.
+    func refreshStaleSupport() {
+        guard let support, supportCheck == nil, !Self.supportIsFresh(support, now: .now)
+        else { return }
+        Task { _ = await serverSupported() }
+    }
+
+    /// Whether a joined room's sync delta touches what call availability
+    /// depends on. A limited timeline may have skipped state, so it counts.
+    nonisolated static func touchesCallState(_ room: JoinedRoomDelta, userId: UserId?) -> Bool {
+        if room.timelineLimited { return true }
+        if room.sticky.contains(where: { $0.type == RTCIdentifier.memberEventType }) { return true }
+        return (room.state + room.timeline).contains { event in
+            switch event.type {
+            case RTCIdentifier.slotEventType, RTCIdentifier.memberEventType,
+                 EventType.roomPowerLevels.rawValue, EventType.roomEncryption.rawValue:
+                true
+            case EventType.roomMember.rawValue:
+                event.stateKey != nil && event.stateKey == userId?.value
+            default:
+                false
+            }
+        }
     }
 
     /// Whether a call can be started or joined in `roomId`, and why not:
