@@ -83,6 +83,8 @@ struct CallAvailabilityTests {
         ([], [event("m.room.power_levels", stateKey: "")], true),
         ([], [event("m.room.encryption", stateKey: "")], true),
         ([], [event("m.room.member", stateKey: "@me:x")], true),
+        ([event("org.matrix.msc4075.rtc.notification")], [], true),
+        ([event("org.matrix.msc4310.rtc.decline")], [], true),
     ]
 
     @Test(arguments: callStateCases)
@@ -97,6 +99,8 @@ struct CallAvailabilityTests {
         let me = UserId(unchecked: "@me:x")
         #expect(RelayCallService.touchesCallState(
             JoinedRoomDelta(sticky: [Self.event("m.rtc.member")]), userId: me))
+        #expect(RelayCallService.touchesCallState(
+            JoinedRoomDelta(sticky: [Self.event("org.matrix.msc4075.rtc.notification")]), userId: me))
         // A gap may have skipped state events.
         #expect(RelayCallService.touchesCallState(JoinedRoomDelta(timelineLimited: true), userId: me))
         #expect(!RelayCallService.touchesCallState(JoinedRoomDelta(), userId: me))
@@ -268,5 +272,33 @@ struct CallReconnectPolicyTests {
         #expect(CallReconnectPolicy.backoff(afterAttempt: 0, requestTimeout: .seconds(1)) == .seconds(1))
         #expect(CallReconnectPolicy.backoff(afterAttempt: 2, requestTimeout: .seconds(1)) == .seconds(4))
         #expect(CallReconnectPolicy.backoff(afterAttempt: 4, requestTimeout: .seconds(3)) == .seconds(30))
+    }
+}
+
+@Suite
+struct IncomingRingTests {
+    static func ring(isDirect: Bool, intent: CallApplication.Intent) -> IncomingRing {
+        IncomingRing(
+            id: EventId(unchecked: "$invite"), roomId: RoomId(unchecked: "!room:x"),
+            callerId: UserId(unchecked: "@alice:x"), callerName: "Alice", callerAvatarURL: "mxc://x/alice",
+            roomName: "Design Team", roomAvatarURL: "mxc://x/room",
+            isDirect: isDirect, intent: intent, expiresAt: .now)
+    }
+
+    @Test func directCallsShowTheCallerAndRoomCallsTheRoom() {
+        let direct = Self.ring(isDirect: true, intent: .video)
+        #expect(direct.title == "Alice")
+        #expect(direct.avatarURL == "mxc://x/alice")
+        let room = Self.ring(isDirect: false, intent: .audio)
+        #expect(room.title == "Design Team")
+        #expect(room.avatarURL == "mxc://x/room")
+        #expect(room.subtitle.contains("Alice"))
+    }
+
+    @Test func subtitlesDistinguishMediaAndRoomKind() {
+        let subtitles = [true, false].flatMap { isDirect in
+            [CallApplication.Intent.video, .audio].map { Self.ring(isDirect: isDirect, intent: $0).subtitle }
+        }
+        #expect(Set(subtitles).count == 4)
     }
 }

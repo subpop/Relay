@@ -83,6 +83,13 @@ struct MainView: View {
                 in: room, intent: intent,
                 action: CallButtonState(callAvailability, serverName: homeserverName).action)
         }
+        .onChange(of: appActions.acceptedRing) { _, accepted in
+            guard let accepted else { return }
+            appActions.acceptedRing = nil
+            selectedRoomId = accepted.roomId.value
+            guard let room = client.storedRoom(accepted.roomId) else { return }
+            startCall(in: room, intent: accepted.intent)
+        }
         .onDisappear {
             appActions.callCommandTitles = nil
         }

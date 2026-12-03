@@ -174,6 +174,11 @@ struct RelayApp: App {
                     await DockBadgeController(client: client).run()
                 }
                 .task {
+                    await RingingWindowController(
+                        client: client, callManager: callManager, appActions: appActions
+                    ).run()
+                }
+                .task {
                     for await event in client.notificationEvents() {
                         handleNotificationEvent(event)
                     }
@@ -372,6 +377,15 @@ final class AppActions {
     var callCommandTitles: CallCommandTitles?
     /// Set by a call command; ``MainView`` handles it and clears it.
     var requestedCallIntent: CallApplication.Intent?
+    /// An incoming call the user accepted from the ringing window;
+    /// ``MainView`` opens its room, joins, and clears it.
+    var acceptedRing: AcceptedRing?
+}
+
+/// An incoming call to join, and with which media.
+struct AcceptedRing: Equatable {
+    var roomId: RoomId
+    var intent: CallApplication.Intent
 }
 
 /// The File menu's call command titles, matching the Call button's choices

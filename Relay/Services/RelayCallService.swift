@@ -230,10 +230,14 @@ final class RelayCallService {
     /// depends on. A limited timeline may have skipped state, so it counts.
     nonisolated static func touchesCallState(_ room: JoinedRoomDelta, userId: UserId?) -> Bool {
         if room.timelineLimited { return true }
-        if room.sticky.contains(where: { $0.type == RTCIdentifier.memberEventType }) { return true }
+        let stickyCallTypes: Set = [
+            RTCIdentifier.memberEventType, RTCRinging.inviteEventType, RTCRinging.declineEventType,
+        ]
+        if room.sticky.contains(where: { stickyCallTypes.contains($0.type) }) { return true }
         return (room.state + room.timeline).contains { event in
             switch event.type {
             case RTCIdentifier.slotEventType, RTCIdentifier.memberEventType,
+                 RTCRinging.inviteEventType, RTCRinging.declineEventType,
                  EventType.roomPowerLevels.rawValue, EventType.roomEncryption.rawValue:
                 true
             case EventType.roomMember.rawValue:
@@ -242,6 +246,54 @@ final class RelayCallService {
                 false
             }
         }
+    }
+
+    /// Whether the homeserver supports stable MatrixRTC (see
+    /// `serverSupported`).
+    func isServerSupported() async -> Bool {
+        await serverSupported()
+    }
+
+    /// The newest call invite ringing the local user in `room` (MSC4075),
+    /// skipping invites in `excluding`; nil when none is active.
+    func incomingRing(in room: RelayRoom, excluding: Set<EventId>, now: Date) -> IncomingRing? {
+        guard let userId = client.userId, let reader, room.membership == .join else { return nil }
+        let roomId = room.roomId
+        let members = (try? reader.stickyMap(
+            roomId: roomId, type: RTCIdentifier.memberEventType, now: now)) ?? []
+        let state = try? reader.roomStateSummary(roomId)
+        let invites = RTCInviteResolver.activeInvites(
+            for: userId,
+            inviteEntries: (try? reader.stickyMap(
+                roomId: roomId, type: RTCRinging.inviteEventType, now: now)) ?? [],
+            memberEntries: members,
+            declines: ((try? reader.stickyMap(
+                roomId: roomId, type: RTCRinging.declineEventType, now: now)) ?? []).map(\.event),
+            slotContents: (try? reader.rtcSlotContents(roomId: roomId)) ?? [:],
+            canNotifyRoom: {
+                RTCPermissions.canNotifyRoom(
+                    $0, powerLevels: state?.powerLevels,
+                    createSender: state?.createEventSender, createContent: state?.createEventContent)
+            },
+            now: now)
+        guard let invite = invites.filter({ !excluding.contains($0.eventId) })
+            .max(by: { $0.expiresAt < $1.expiresAt })
+        else { return nil }
+        // The caller's own membership says which media they started with.
+        let callerIntent = members.lazy
+            .filter { $0.key.sender == invite.sender }
+            .compactMap { RTCMember(content: $0.event.content) }
+            .first { $0.membership == .join && $0.slotId == invite.slotId }?
+            .application.flatMap(CallApplication.init)?.intent
+        let caller = room.memberDetails[invite.sender]
+        return IncomingRing(
+            id: invite.eventId, roomId: roomId, callerId: invite.sender,
+            callerName: caller?.displayname ?? invite.sender.value,
+            callerAvatarURL: caller?.avatarUrl,
+            roomName: room.displayName, roomAvatarURL: room.avatarURL?.value,
+            isDirect: room.isDirect,
+            intent: callerIntent ?? invite.invite.legacyIntent ?? .video,
+            expiresAt: invite.expiresAt)
     }
 
     /// Whether a call can be started or joined in `roomId`, and why not:
