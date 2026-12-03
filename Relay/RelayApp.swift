@@ -109,6 +109,9 @@ struct RelayApp: App {
                 .environment(\.callManager, callManager)
                 .preferredColorScheme(appearanceMode.colorScheme)
         }
+        // Only a started call opens this window; a Window menu item would
+        // open it empty.
+        .commandsRemoved()
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .defaultSize(width: 360, height: 540)
