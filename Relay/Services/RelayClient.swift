@@ -409,9 +409,22 @@ final class RelayClient {
     /// of their decline or membership arrives.
     @ObservationIgnored private var declinedRingIds: Set<EventId> = []
     @ObservationIgnored private var ringExpiryTask: Task<Void, Never>?
-    /// Slots this client sent invites for, by room, so hanging up can
-    /// withdraw them.
-    @ObservationIgnored private var sentInviteSlots: [RoomId: String] = [:]
+    /// Invites this client sent, by room: hanging up withdraws them, and
+    /// a call nobody answers ends when they're declined or expire.
+    @ObservationIgnored private var sentInvites: [RoomId: SentInvite] = [:]
+    /// The live call's view model, told when its invite goes unanswered.
+    @ObservationIgnored private weak var activeCallViewModel: CallViewModel?
+
+    /// An invite this client sent for a call it started.
+    private struct SentInvite {
+        var slotId: String
+        var eventId: EventId
+        var invitees: Set<UserId>
+        var expiresAt: Date
+        /// Someone answered, or the caller was told nobody would.
+        var isSettled = false
+        var expiryCheck: Task<Void, Never>?
+    }
     /// Secret storage for the session blob and crypto material.
     /// Injected so tests can substitute an ephemeral store: the
     /// default live keychain is shared with the running app, and a
@@ -1688,8 +1701,58 @@ final class RelayClient {
                     callService.incomingRing(in: $0, excluding: declinedRingIds, now: now)
                 }
                 : nil
+            if sentInvites[roomId] != nil, let reader = storeReader {
+                await settleSentInvite(in: roomId, reader: reader, now: now)
+            }
         }
         scheduleRingExpiry()
+    }
+
+    /// End the caller's call when everyone rung declined, or the invite
+    /// expired with none of them joined; stop checking once one joins.
+    private func settleSentInvite(in roomId: RoomId, reader: MatrixStoreReader, now: Date) async {
+        guard var sent = sentInvites[roomId], !sent.isSettled else { return }
+        let members = (try? reader.stickyMap(
+            roomId: roomId, type: RTCIdentifier.memberEventType, now: now)) ?? []
+        let answered = members.contains { entry in
+            guard sent.invitees.contains(entry.key.sender),
+                  let member = RTCMember(content: entry.event.content)
+            else { return false }
+            return member.membership == .join && member.slotId == sent.slotId
+        }
+        let declines = (try? reader.stickyMap(
+            roomId: roomId, type: RTCRinging.declineEventType, now: now)) ?? []
+        let declinedBy = Set(declines.compactMap { entry in
+            RTCDecline.declinedInvite(in: entry.event.content) == sent.eventId ? entry.key.sender : nil
+        })
+        let message: String?
+        if answered {
+            message = nil
+        } else if sent.invitees.isSubset(of: declinedBy) {
+            message = sent.invitees.count == 1
+                ? String(
+                    localized: "\(inviteeName(sent, in: roomId)) declined the call.",
+                    comment: "Call window: the person rung declined; the placeholder is their name")
+                : String(localized: "Everyone you called declined.", comment: "Call window: every person rung declined")
+        } else if now >= sent.expiresAt {
+            message = sent.invitees.count == 1
+                ? String(
+                    localized: "\(inviteeName(sent, in: roomId)) didn't answer.",
+                    comment: "Call window: the person rung didn't answer in time; the placeholder is their name")
+                : String(localized: "No one answered.", comment: "Call window: nobody rung answered in time")
+        } else {
+            return
+        }
+        sent.isSettled = true
+        sent.expiryCheck?.cancel()
+        sentInvites[roomId] = sent
+        guard let message, callService?.activeCallRoomId == roomId else { return }
+        await activeCallViewModel?.endUnansweredCall(message)
+    }
+
+    private func inviteeName(_ sent: SentInvite, in roomId: RoomId) -> String {
+        guard let invitee = sent.invitees.first else { return "" }
+        return storedRoom(roomId)?.memberDetails[invitee]?.displayname ?? invitee.value
     }
 
     /// Re-check the rooms that are ringing when the first invite expires.
@@ -1733,15 +1796,24 @@ final class RelayClient {
             .filter { $0.key != userId && $0.value.membership == .join }
             .map(\.key).sorted { $0.value < $1.value }
         guard !others.isEmpty, !(await callJoinChoice(roomId: roomId)).isOngoing else { return }
+        let sentAt = Date.now
         let invite = RTCInvite(
             slotId: CallApplication.slotId,
-            senderTimestamp: Int(Date.now.timeIntervalSince1970 * 1000),
+            senderTimestamp: Int(sentAt.timeIntervalSince1970 * 1000),
             mentionedUsers: others, legacyIntent: intent)
         do {
-            _ = try await client.sendRingingEvent(
+            let eventId = try await client.sendRingingEvent(
                 roomId: matrixRoomId, type: RTCRinging.inviteEventType,
                 content: invite.content, encrypted: room.isEncrypted)
-            sentInviteSlots[matrixRoomId] = CallApplication.slotId
+            let expiresAt = sentAt.addingTimeInterval(Double(invite.lifetimeMs) / 1000)
+            sentInvites[matrixRoomId] = SentInvite(
+                slotId: CallApplication.slotId, eventId: eventId, invitees: Set(others),
+                expiresAt: expiresAt,
+                expiryCheck: Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(max(0, expiresAt.timeIntervalSinceNow) + 0.5))
+                    guard !Task.isCancelled, let self, let reader = self.storeReader else { return }
+                    await self.settleSentInvite(in: matrixRoomId, reader: reader, now: .now)
+                })
             RelayLog.calls.info(
                 "Call invite sent room=\(roomId, privacy: .private(mask: .hash)) invitees=\(others.count, privacy: .public)")
         } catch {
@@ -1754,7 +1826,9 @@ final class RelayClient {
     /// so it stops ringing for anyone who hasn't answered.
     func withdrawCallInvite(roomId: String) async {
         let matrixRoomId = RoomId(unchecked: roomId)
-        guard let client, let slotId = sentInviteSlots.removeValue(forKey: matrixRoomId) else { return }
+        guard let client, let sent = sentInvites.removeValue(forKey: matrixRoomId) else { return }
+        sent.expiryCheck?.cancel()
+        let slotId = sent.slotId
         do {
             _ = try await client.sendRingingEvent(
                 roomId: matrixRoomId, type: RTCRinging.inviteEventType,
@@ -1790,7 +1864,7 @@ final class RelayClient {
             refreshMembers: { [weak self] roomId in
                 await self?.refreshRoomMembers(roomId: roomId)
             })
-        return CallViewModel(
+        let viewModel = CallViewModel(
             coordinator: coordinator,
             application: application,
             roomId: roomId,
@@ -1804,6 +1878,8 @@ final class RelayClient {
             },
             isNetworkConnected: { [weak self] in self?.isNetworkConnected ?? true },
             networkHealth: { [transport = client.transport] in await transport.networkHealth })
+        activeCallViewModel = viewModel
+        return viewModel
     }
 
     // MARK: - Room Administration

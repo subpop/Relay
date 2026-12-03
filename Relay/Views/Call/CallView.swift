@@ -192,6 +192,14 @@ struct CallView: View {
                     isError: true,
                     detail: message
                 )
+
+            case .ended(let message):
+                endedOverlay(
+                    title: "Call Ended",
+                    systemImage: "phone.down.fill",
+                    isError: false,
+                    detail: message
+                )
             }
 
             // Connection banner. No animation: animated overlays here

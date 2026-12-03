@@ -126,6 +126,9 @@ final class RelayCallService {
         })
     }
 
+    /// The room of the call in progress, if any.
+    var activeCallRoomId: RoomId? { activeCall?.roomId }
+
     /// Forget the active call in `roomId` once it ends.
     func endCall(roomId: RoomId) {
         if activeCall?.roomId == roomId { activeCall = nil }

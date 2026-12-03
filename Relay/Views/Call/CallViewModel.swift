@@ -759,6 +759,17 @@ final class CallViewModel: CallViewModelProtocol {
         onEnd()
     }
 
+    /// End a call nobody joined because the people rung declined or
+    /// didn't answer, saying so instead of waiting on.
+    func endUnansweredCall(_ message: String) async {
+        guard state == .connected || state == .connecting, participants.isEmpty,
+              disconnectTask == nil
+        else { return }
+        RelayLog.calls.info("Ending unanswered call room=\(self.roomID, privacy: .private(mask: .hash))")
+        state = .ended(message)
+        await disconnect()
+    }
+
     /// Publish the microphone, retrying once if it times out. Starting
     /// macOS voice processing can take about as long as LiveKit's publish
     /// timeout (5 s), so a first attempt sometimes misses it.
@@ -791,8 +802,9 @@ final class CallViewModel: CallViewModelProtocol {
             "Disconnected from call room=\(self.roomID, privacy: .private(mask: .hash))"
         )
         // Update UI state immediately — SwiftUI re-renders to the
-        // disconnected state while the awaited cleanup runs.
-        state = .disconnected
+        // disconnected state while the awaited cleanup runs. An explained
+        // ending keeps its overlay up until the user dismisses it.
+        if case .ended = state {} else { state = .disconnected }
         connectingPhase = nil
         participants = []
         isLocalCameraEnabled = false

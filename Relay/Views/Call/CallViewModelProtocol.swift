@@ -27,6 +27,9 @@ enum CallState: Sendable, Equatable {
     case disconnected
     /// The call failed with an error message.
     case failed(String)
+    /// The call ended for a reason worth showing, such as the person
+    /// rung declining or not answering.
+    case ended(String)
 }
 
 /// A snapshot of a single call participant.
