@@ -39,6 +39,10 @@ struct MainView: View {
     @State private var showInspector = false
     /// Call availability for the selected room; nil while checking.
     @State private var callAvailability: RTCCallAvailability?
+    /// The room `callAvailability` was checked for. Rechecks of the same
+    /// room keep the previous answer until the new one arrives, so room
+    /// updates don't flash the Call button through its checking state.
+    @State private var callAvailabilityRoomId: String?
     /// Who is already in the selected room's call, for the Call button's
     /// media choice.
     @State private var callJoinChoice = CallJoinChoice(memberIntents: [])
@@ -158,10 +162,18 @@ struct MainView: View {
                 .frame(minHeight: 340)
                 .toolbar { windowToolbarContent }
                 .task(id: callAvailabilityKey) {
-                    callAvailability = nil
-                    guard let room = currentRoom, room.membership == .join else { return }
-                    callAvailability = await client.callAvailability(roomId: room.roomId.value)
-                    callJoinChoice = await client.callJoinChoice(roomId: room.roomId.value)
+                    guard let room = currentRoom, room.membership == .join else {
+                        callAvailability = nil
+                        callAvailabilityRoomId = nil
+                        return
+                    }
+                    let roomId = room.roomId.value
+                    if callAvailabilityRoomId != roomId {
+                        callAvailability = nil
+                        callAvailabilityRoomId = roomId
+                    }
+                    callAvailability = await client.callAvailability(roomId: roomId)
+                    callJoinChoice = await client.callJoinChoice(roomId: roomId)
                 }
         }
         .navigationTitle("")
