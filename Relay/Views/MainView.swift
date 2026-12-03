@@ -172,8 +172,13 @@ struct MainView: View {
                         callAvailability = nil
                         callAvailabilityRoomId = roomId
                     }
-                    callAvailability = await client.callAvailability(roomId: roomId)
-                    callJoinChoice = await client.callJoinChoice(roomId: roomId)
+                    let availability = await client.callAvailability(roomId: roomId)
+                    callAvailability = availability
+                    // Who is in the call doesn't matter when calls can't
+                    // be made; skip reading the slot again.
+                    callJoinChoice = availability == .serverUnsupported
+                        ? CallJoinChoice(memberIntents: [])
+                        : await client.callJoinChoice(roomId: roomId)
                 }
         }
         .navigationTitle("")

@@ -250,9 +250,11 @@ final class RelayCallService {
     func callAvailability(
         roomId: RoomId, reader: MatrixStoreReader?, roomIsEncrypted: Bool
     ) async -> RTCCallAvailability {
-        guard let context = await callSlotContext(roomId: roomId, reader: reader) else {
-            return .serverUnsupported
-        }
+        // Nothing about the room matters without server support; skip the
+        // slot lookup, which can cost a request on a room's first check.
+        guard await serverSupported(),
+              let context = await callSlotContext(roomId: roomId, reader: reader)
+        else { return .serverUnsupported }
         return RTCCallAvailability.evaluate(
             serverSupported: context.serverSupported,
             slot: context.slot,
