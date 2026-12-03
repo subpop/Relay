@@ -409,6 +409,9 @@ final class RelayClient {
     /// of their decline or membership arrives.
     @ObservationIgnored private var declinedRingIds: Set<EventId> = []
     @ObservationIgnored private var ringExpiryTask: Task<Void, Never>?
+    /// Slots this client sent invites for, by room, so hanging up can
+    /// withdraw them.
+    @ObservationIgnored private var sentInviteSlots: [RoomId: String] = [:]
     /// Secret storage for the session blob and crypto material.
     /// Injected so tests can substitute an ephemeral store: the
     /// default live keychain is shared with the running app, and a
@@ -1715,6 +1718,52 @@ final class RelayClient {
         } catch {
             RelayLog.calls.error(
                 "Decline failed room=\(ring.roomId.value, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    /// Ring the other member of a DM when starting its call with nobody
+    /// else in it. MSC4075 lets clients invite on joining a slot, but only
+    /// when no one else is joined.
+    func ringForNewCall(roomId: String, intent: CallApplication.Intent) async {
+        let matrixRoomId = RoomId(unchecked: roomId)
+        guard let client, let userId = client.userId,
+              let room = storedRoom(matrixRoomId), room.isDirect
+        else { return }
+        let others = room.memberDetails
+            .filter { $0.key != userId && $0.value.membership == .join }
+            .map(\.key).sorted { $0.value < $1.value }
+        guard !others.isEmpty, !(await callJoinChoice(roomId: roomId)).isOngoing else { return }
+        let invite = RTCInvite(
+            slotId: CallApplication.slotId,
+            senderTimestamp: Int(Date.now.timeIntervalSince1970 * 1000),
+            mentionedUsers: others, legacyIntent: intent)
+        do {
+            _ = try await client.sendRingingEvent(
+                roomId: matrixRoomId, type: RTCRinging.inviteEventType,
+                content: invite.content, encrypted: room.isEncrypted)
+            sentInviteSlots[matrixRoomId] = CallApplication.slotId
+            RelayLog.calls.info(
+                "Call invite sent room=\(roomId, privacy: .private(mask: .hash)) invitees=\(others.count, privacy: .public)")
+        } catch {
+            RelayLog.calls.error(
+                "Call invite failed room=\(roomId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    /// Withdraw this client's invite for `roomId`'s call, if it sent one,
+    /// so it stops ringing for anyone who hasn't answered.
+    func withdrawCallInvite(roomId: String) async {
+        let matrixRoomId = RoomId(unchecked: roomId)
+        guard let client, let slotId = sentInviteSlots.removeValue(forKey: matrixRoomId) else { return }
+        do {
+            _ = try await client.sendRingingEvent(
+                roomId: matrixRoomId, type: RTCRinging.inviteEventType,
+                content: RTCInvite.withdrawalContent(slotId: slotId),
+                encrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+            RelayLog.calls.info("Call invite withdrawn room=\(roomId, privacy: .private(mask: .hash))")
+        } catch {
+            RelayLog.calls.error(
+                "Call invite withdrawal failed room=\(roomId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
         }
     }
 

@@ -27,6 +27,8 @@ final class CallManager {
     /// A hang-up still finishing after its window closed. A new call
     /// waits for it, so its leave lands before the next join.
     @ObservationIgnored private var endingCall: Task<Void, Never>?
+    /// The client of the current call, to withdraw its invite on hang-up.
+    @ObservationIgnored private weak var client: RelayClient?
 
     /// Whether there is an active or preparing call.
     var hasActiveCall: Bool {
@@ -50,6 +52,9 @@ final class CallManager {
         await endingCall?.value
         do {
             let viewModel = try await client.prepareCall(roomId: roomId, intent: intent)
+            self.client = client
+            // Ring the other side of a DM while joining.
+            Task { await client.ringForNewCall(roomId: roomId, intent: intent) }
             activeCallViewModel = viewModel
             isPreparingCredentials = false
             openWindow(id: "call")
@@ -63,6 +68,9 @@ final class CallManager {
     }
 
     func endCall() async {
+        if let client, let callRoomId {
+            Task { await client.withdrawCallInvite(roomId: callRoomId) }
+        }
         // Leaving (sending the leave, disconnecting LiveKit) can take a
         // couple of seconds; it finishes in the background so the window
         // closes at once instead of looking hung.
