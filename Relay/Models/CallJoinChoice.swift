@@ -19,17 +19,27 @@ import MatrixRTC
 /// how the Call button labels each choice (MSC4196 consent: the user sees
 /// whether their camera will be on before joining).
 struct CallJoinChoice: Equatable {
+    /// The `UserDefaults` key for the media calls start with by default
+    /// (Settings › Behavior › Calling).
+    nonisolated static let preferredIntentKey = "calling.defaultIntent"
+
     /// Whether members are already in the call.
     var isOngoing: Bool
-    /// The media the Call button's primary action joins with.
-    var defaultIntent: CallApplication.Intent
+    /// Whether every member is in the call audio-only.
+    var isAudioOnly: Bool
 
     /// The choice for a call whose current members disclosed `intents`
-    /// (nil where a member did not). Joining defaults to audio only when
-    /// every member is audio-only; otherwise it defaults to video.
+    /// (nil where a member did not).
     init(memberIntents intents: [CallApplication.Intent?]) {
         isOngoing = !intents.isEmpty
-        defaultIntent = isOngoing && intents.allSatisfy { $0 == .audio } ? .audio : .video
+        isAudioOnly = isOngoing && intents.allSatisfy { $0 == .audio }
+    }
+
+    /// The media the Call button's primary action joins with: the user's
+    /// `preferred` media, except audio only when every member is
+    /// audio-only.
+    func defaultIntent(preferring preferred: CallApplication.Intent) -> CallApplication.Intent {
+        isAudioOnly ? .audio : preferred
     }
 
     /// The label for joining with `intent`.

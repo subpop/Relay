@@ -184,8 +184,13 @@ struct CallJoinChoiceTests {
         intents: [CallApplication.Intent?], expected: CallApplication.Intent
     ) {
         let choice = CallJoinChoice(memberIntents: intents)
-        #expect(choice.defaultIntent == expected)
+        #expect(choice.defaultIntent(preferring: .video) == expected)
         #expect(choice.isOngoing == !intents.isEmpty)
+    }
+
+    @Test(arguments: [[], [.video], [.audio, .video], [nil]] as [[CallApplication.Intent?]])
+    func preferringAudioAlwaysDefaultsToAudio(intents: [CallApplication.Intent?]) {
+        #expect(CallJoinChoice(memberIntents: intents).defaultIntent(preferring: .audio) == .audio)
     }
 
     @Test func labelsDistinguishVideoAndJoiningFromStarting() {

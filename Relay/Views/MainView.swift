@@ -46,6 +46,7 @@ struct MainView: View {
     /// Who is already in the selected room's call, for the Call button's
     /// media choice.
     @State private var callJoinChoice = CallJoinChoice(memberIntents: [])
+    @AppStorage(CallJoinChoice.preferredIntentKey) private var preferredCallIntent = CallApplication.Intent.video
     /// The media to join with once the user confirms enabling calls.
     @State private var pendingCallIntent: CallApplication.Intent?
     /// Whether the Call button's explanation of why calls are unavailable
@@ -683,13 +684,14 @@ struct MainView: View {
             ToolbarItem(placement: .primaryAction) {
                 let callButton = CallButtonState(callAvailability, serverName: homeserverName)
                 let choice = callJoinChoice
+                let defaultIntent = choice.defaultIntent(preferring: preferredCallIntent)
                 Group {
                     if let explanation = callButton.explanation {
                         // Calls can't be made here: clicking explains why
                         // instead of offering media choices.
                         Button(
-                            choice.title(for: choice.defaultIntent),
-                            systemImage: CallJoinChoice.systemImage(for: choice.defaultIntent)
+                            choice.title(for: defaultIntent),
+                            systemImage: CallJoinChoice.systemImage(for: defaultIntent)
                         ) {
                             isShowingCallExplanation = true
                         }
@@ -707,14 +709,14 @@ struct MainView: View {
                             }
                         } label: {
                             Label(
-                                choice.title(for: choice.defaultIntent),
-                                systemImage: CallJoinChoice.systemImage(for: choice.defaultIntent))
+                                choice.title(for: defaultIntent),
+                                systemImage: CallJoinChoice.systemImage(for: defaultIntent))
                         } primaryAction: {
-                            requestCall(in: room, intent: choice.defaultIntent, action: callButton.action)
+                            requestCall(in: room, intent: defaultIntent, action: callButton.action)
                         }
                     }
                 }
-                .help(callButton.action == .start ? choice.title(for: choice.defaultIntent) : callButton.help)
+                .help(callButton.action == .start ? choice.title(for: defaultIntent) : callButton.help)
                 .disabled(!callButton.isEnabled
                     || callManager.hasActiveCall || callManager.isPreparingCredentials)
                 .confirmationDialog(

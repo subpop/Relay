@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import MatrixRTC
 import SwiftUI
 
 /// The Behavior tab of the Settings window, providing toggles and pickers for
-/// privacy, timeline display, and media preferences.
+/// privacy, timeline display, media, and calling preferences.
 struct SettingsBehaviorTab: View {
     @AppStorage("safety.sendReadReceipts") private var sendReadReceipts = true
     @AppStorage("safety.sendTypingNotifications") private var sendTypingNotifications = true
@@ -30,6 +31,7 @@ struct SettingsBehaviorTab: View {
     @AppStorage("behavior.showStateEvents") private var showStateEvents = true
     @AppStorage("analytics.giphy.optIn") private var giphyAnalyticsOptIn = false
     @AppStorage(RelayClient.shareFocusStatusKey) private var shareFocusStatus = false
+    @AppStorage(CallJoinChoice.preferredIntentKey) private var preferredCallIntent = CallApplication.Intent.video
     @Environment(RelayClient.self) private var client
 
     var body: some View {
@@ -131,6 +133,17 @@ struct SettingsBehaviorTab: View {
                 Text("Media")
                 Text("Hidden previews can always be revealed by clicking on the media.")
             }
+
+            Section {
+                Picker("Start Calls With", selection: $preferredCallIntent) {
+                    Text("Video").tag(CallApplication.Intent.video)
+                    Text("Audio Only").tag(CallApplication.Intent.audio)
+                }
+                .pickerStyle(.radioGroup)
+            } header: {
+                Text("Calling")
+                Text("The Call button starts or joins calls this way; its menu offers the other. Calls where everyone is audio-only are always joined with audio only.")
+            }
         }
         .formStyle(.grouped)
     }
@@ -186,4 +199,5 @@ enum MediaPreviewMode: String, CaseIterable {
             .tabItem { Label("Behavior", systemImage: "gearshape") }
     }
     .frame(width: 480)
+    .environment(RelayClient())
 }
