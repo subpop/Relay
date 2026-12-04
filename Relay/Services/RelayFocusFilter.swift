@@ -15,17 +15,23 @@
 import AppIntents
 
 /// Relay's Focus filter: added to a Focus in System Settings › Focus, it
-/// shows the user as unavailable on Matrix while that Focus is on, if
-/// they've allowed sharing Focus status in Relay's settings.
+/// silences incoming calls while that Focus is on, and can show the user
+/// as unavailable on Matrix if they've allowed sharing Focus status in
+/// Relay's settings.
 ///
 /// The system runs this with the filter's settings when the Focus turns
-/// on, and with the defaults (`showsUnavailable` false) when it turns off.
+/// on, and with the defaults (both options off) when it turns off.
 struct RelayFocusFilter: SetFocusFilterIntent {
     static let title: LocalizedStringResource = LocalizedStringResource(
         "Set Matrix Status", comment: "Focus filter title in System Settings")
     static let description = IntentDescription(LocalizedStringResource(
-        "While this Focus is on, show you as unavailable to people in your Matrix rooms. Requires Share Focus Status in Relay's settings.",
+        "While this Focus is on, keep incoming calls from ringing, and optionally show you as unavailable to people in your Matrix rooms (requires Share Focus Status in Relay's settings).",
         comment: "Focus filter description in System Settings"))
+
+    @Parameter(
+        title: LocalizedStringResource("Silence Incoming Calls", comment: "Focus filter option"),
+        default: false)
+    var silencesCalls: Bool
 
     @Parameter(
         title: LocalizedStringResource("Show as Unavailable", comment: "Focus filter option"),
@@ -39,26 +45,35 @@ struct RelayFocusFilter: SetFocusFilterIntent {
     @Dependency private var client: RelayClient
 
     var displayRepresentation: DisplayRepresentation {
-        guard showsUnavailable else {
-            return DisplayRepresentation(title: LocalizedStringResource(
-                "Status Unchanged", comment: "Focus filter summary: Matrix status left as is"))
+        let title: LocalizedStringResource = switch (silencesCalls, showsUnavailable) {
+        case (true, true):
+            LocalizedStringResource(
+                "Calls Silenced, Unavailable on Matrix", comment: "Focus filter summary: both options on")
+        case (true, false):
+            LocalizedStringResource("Calls Silenced", comment: "Focus filter summary: incoming calls don't ring")
+        case (false, true):
+            LocalizedStringResource("Unavailable on Matrix", comment: "Focus filter summary: shown as unavailable")
+        case (false, false):
+            LocalizedStringResource("No Changes", comment: "Focus filter summary: neither option on")
         }
         return DisplayRepresentation(
-            title: LocalizedStringResource(
-                "Unavailable on Matrix", comment: "Focus filter summary: shown as unavailable"),
-            subtitle: statusMessage.map { LocalizedStringResource(stringLiteral: $0) })
+            title: title,
+            subtitle: showsUnavailable ? statusMessage.map { LocalizedStringResource(stringLiteral: $0) } : nil)
     }
 
-    /// Adding the filter suggests showing as unavailable, so the filter
-    /// does something without further setup.
+    /// Adding the filter suggests both options, so it does something
+    /// without further setup.
     static func suggestedFocusFilters(for context: FocusFilterSuggestionContext) async -> [RelayFocusFilter] {
         let filter = RelayFocusFilter()
+        filter.silencesCalls = true
         filter.showsUnavailable = true
         return [filter]
     }
 
     func perform() async throws -> some IntentResult {
-        await client.applyFocusPresence(isFocused: showsUnavailable, statusMessage: statusMessage)
+        await client.applyFocusFilter(
+            silencesCalls: silencesCalls, showsUnavailable: showsUnavailable,
+            statusMessage: statusMessage)
         return .result()
     }
 }

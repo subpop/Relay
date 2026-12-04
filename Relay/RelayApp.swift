@@ -175,6 +175,14 @@ struct RelayApp: App {
                     // Lets RelayFocusFilter reach the client when a Focus changes.
                     let client = client
                     AppDependencyManager.shared.add(dependency: client)
+                    // A Focus may already be on: the system only runs the
+                    // filter when one changes.
+                    if let filter = try? await RelayFocusFilter.current {
+                        await client.applyFocusFilter(
+                            silencesCalls: filter.silencesCalls,
+                            showsUnavailable: filter.showsUnavailable,
+                            statusMessage: filter.statusMessage)
+                    }
                 }
                 .task {
                     await DockBadgeController(client: client).run()

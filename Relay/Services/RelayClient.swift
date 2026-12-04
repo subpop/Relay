@@ -1691,6 +1691,17 @@ final class RelayClient {
 
     // MARK: - Focus Status
 
+    /// Whether a Focus with Relay's filter is on and silences incoming
+    /// calls: they don't ring, and only a notification records them.
+    private(set) var callsSilencedByFocus = false
+
+    /// Apply Relay's Focus filter (`RelayFocusFilter`): run by the system
+    /// when a Focus with it turns on or off, and at launch.
+    func applyFocusFilter(silencesCalls: Bool, showsUnavailable: Bool, statusMessage: String?) async {
+        callsSilencedByFocus = silencesCalls
+        await applyFocusPresence(isFocused: showsUnavailable, statusMessage: statusMessage)
+    }
+
     /// The setting that allows sharing Focus status on Matrix. Off unless
     /// the user turns it on in Settings.
     nonisolated static let shareFocusStatusKey = "safety.shareFocusStatus"

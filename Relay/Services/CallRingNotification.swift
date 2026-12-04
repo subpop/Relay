@@ -17,12 +17,9 @@ import MatrixKit
 import os
 import UserNotifications
 
-/// An incoming call as a system notification, used while Relay isn't the
-/// active app. macOS applies the user's Focus to it: if the Focus allows
-/// Relay it rings, otherwise it waits quietly in Notification Center.
-/// Apps can't read whether a Focus allows them without a capability
-/// personal teams can't sign, so the notification is how ringing follows
-/// the Focus.
+/// A silent notification recording an incoming call in Notification
+/// Center, with Accept and Decline actions. The ringing itself is the
+/// ringing window's (`RingingWindowController`).
 enum CallRingNotification {
     nonisolated static let categoryIdentifier = "INCOMING_CALL"
     nonisolated static let acceptVideoActionIdentifier = "ACCEPT_CALL_VIDEO"
@@ -57,8 +54,10 @@ enum CallRingNotification {
         let content = UNMutableNotificationContent()
         content.title = ring.title
         content.body = ring.subtitle
-        content.sound = ringtone()
         content.categoryIdentifier = categoryIdentifier
+        // A record, not an alert: the ringing window rings. Passive goes
+        // straight to Notification Center without a banner or sound.
+        content.interruptionLevel = .passive
         content.threadIdentifier = ring.roomId.value
         content.userInfo = [roomIdKey: ring.roomId.value, inviteIdKey: ring.id.value]
         do {
@@ -78,13 +77,7 @@ enum CallRingNotification {
 
     private static func identifier(for inviteId: EventId) -> String { "ring-\(inviteId.value)" }
 
-    // MARK: - Ringtone
-
     /// The bundled ringtone (`Ringtone.caf`, from
-    /// `scripts/generate-ringtone.swift`), shared with the ringing window.
+    /// `scripts/generate-ringtone.swift`) the ringing window loops.
     nonisolated static let ringtoneFileName = "Ringtone.caf"
-
-    private static func ringtone() -> UNNotificationSound {
-        UNNotificationSound(named: UNNotificationSoundName(ringtoneFileName))
-    }
 }

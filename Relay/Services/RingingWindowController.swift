@@ -20,11 +20,12 @@ import Observation
 import os
 import SwiftUI
 
-/// Rings for ``RelayClient/incomingRing``: in a floating ringing window
-/// with a looping ringtone while Relay is the active app, otherwise as a
-/// system notification so macOS applies the user's Focus
-/// (``CallRingNotification``). Switching to Relay while a notification
-/// rings, e.g. by clicking it, moves the ring into the window.
+/// Rings for ``RelayClient/incomingRing`` while Relay is running: a
+/// floating ringing window and a looping ringtone, unless a Focus with
+/// Relay's filter silences calls (``RelayClient/callsSilencedByFocus``).
+/// Either way a silent notification records the call
+/// (``CallRingNotification``); switching to Relay during a silenced call
+/// shows the window, still without the ringtone.
 ///
 /// The window is an `NSPanel` rather than a SwiftUI scene so it can float
 /// above other apps, including full-screen ones, on every Space, without
@@ -36,8 +37,8 @@ final class RingingWindowController {
     private let appActions: AppActions
     private var panel: NSPanel?
     private var shownRingId: EventId?
-    /// The ring is showing as a notification rather than the window.
-    private var isRingingInNotification = false
+    /// The shown ring is silenced by a Focus.
+    private var isSilencedByFocus = false
     private let ringtone = Ringtone()
 
     init(client: RelayClient, callManager: CallManager, appActions: AppActions) {
@@ -53,7 +54,7 @@ final class RingingWindowController {
             for await _ in NotificationCenter.default.notifications(
                 named: NSApplication.didBecomeActiveNotification)
             {
-                self?.moveRingIntoWindow()
+                self?.showSilencedRing()
             }
         }
         await withTaskCancellationHandler {
@@ -71,50 +72,57 @@ final class RingingWindowController {
     private func observe(_ continuation: AsyncStream<Void>.Continuation) {
         withObservationTracking {
             // Already in a call: don't ring over it.
-            update(callManager.hasActiveCall ? nil : client.incomingRing)
+            update(
+                callManager.hasActiveCall ? nil : client.incomingRing,
+                silencedByFocus: client.callsSilencedByFocus)
         } onChange: {
             continuation.yield()
         }
     }
 
-    private func update(_ ring: IncomingRing?) {
+    private func update(_ ring: IncomingRing?, silencedByFocus: Bool) {
         guard let ring else {
             close()
             return
         }
-        guard ring.id != shownRingId else { return }
-        shownRingId = ring.id
-        if NSApp.isActive {
-            RelayLog.calls.info("Ringing in the ringing window room=\(ring.roomId.value, privacy: .private(mask: .hash))")
-            ringInWindow(ring)
-        } else {
-            RelayLog.calls.info("Ringing through a notification room=\(ring.roomId.value, privacy: .private(mask: .hash))")
-            isRingingInNotification = true
+        if ring.id != shownRingId {
+            shownRingId = ring.id
+            isSilencedByFocus = silencedByFocus
             Task { await CallRingNotification.post(ring) }
+            if silencedByFocus {
+                RelayLog.calls.info("Ring silenced by Focus room=\(ring.roomId.value, privacy: .private(mask: .hash))")
+            } else {
+                RelayLog.calls.info("Ringing room=\(ring.roomId.value, privacy: .private(mask: .hash))")
+                ringInWindow(ring)
+            }
+        } else if silencedByFocus != isSilencedByFocus {
+            // A Focus turned on or off mid-ring.
+            isSilencedByFocus = silencedByFocus
+            if silencedByFocus {
+                ringtone.stop()
+                panel?.orderOut(nil)
+            } else {
+                ringInWindow(ring)
+            }
         }
     }
 
-    /// Show the ringing window, with the ringtone unless `isSilenced`.
-    private func ringInWindow(_ ring: IncomingRing, isSilenced: Bool = false) {
-        show(ring, isSilenced: isSilenced)
-        if !isSilenced { ringtone.start() }
+    private func ringInWindow(_ ring: IncomingRing) {
+        show(ring)
+        ringtone.start()
         AccessibilityNotification.Announcement(String(
             localized: "\(ring.title) is calling",
             comment: "VoiceOver announcement when a call rings; the placeholder is the caller or room"))
             .post()
     }
 
-    /// Relay became active while a notification rings: show the call in
-    /// the window, without the ringtone. Relay can't tell whether a Focus
-    /// silenced the notification, so only macOS decides whether it rings.
-    private func moveRingIntoWindow() {
-        guard isRingingInNotification, let ring = client.incomingRing, ring.id == shownRingId,
+    /// Relay became active during a call a Focus silenced: show the
+    /// window so it can be answered, without the ringtone.
+    private func showSilencedRing() {
+        guard isSilencedByFocus, let ring = client.incomingRing, ring.id == shownRingId,
               !callManager.hasActiveCall
         else { return }
-        RelayLog.calls.info("Ring moved into the ringing window room=\(ring.roomId.value, privacy: .private(mask: .hash))")
-        isRingingInNotification = false
-        CallRingNotification.remove(ring.id)
-        ringInWindow(ring, isSilenced: true)
+        show(ring, isSilenced: true)
     }
 
     private func show(_ ring: IncomingRing, isSilenced: Bool = false) {
@@ -164,7 +172,7 @@ final class RingingWindowController {
         panel?.orderOut(nil)
         if let shownRingId { CallRingNotification.remove(shownRingId) }
         shownRingId = nil
-        isRingingInNotification = false
+        isSilencedByFocus = false
     }
 
     private func accept(_ ring: IncomingRing, intent: CallApplication.Intent) {
