@@ -412,6 +412,9 @@ final class RelayClient {
     /// Invites this client sent, by room: hanging up withdraws them, and
     /// a call nobody answers ends when they're declined or expire.
     @ObservationIgnored private var sentInvites: [RoomId: SentInvite] = [:]
+    /// The presence to restore when the Focus that set the user
+    /// unavailable ends; non-nil while a Focus is shown on Matrix.
+    @ObservationIgnored private var presenceBeforeFocus: UserPresence?
     /// The live call's view model, told when its invite goes unanswered.
     @ObservationIgnored private weak var activeCallViewModel: CallViewModel?
 
@@ -1684,6 +1687,52 @@ final class RelayClient {
         return await callService.callJoinChoice(
             roomId: matrixRoomId,
             roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
+    // MARK: - Focus Status
+
+    /// The setting that allows sharing Focus status on Matrix. Off unless
+    /// the user turns it on in Settings.
+    nonisolated static let shareFocusStatusKey = "safety.shareFocusStatus"
+
+    /// Show the user as unavailable on Matrix while a Focus with Relay's
+    /// filter is on (`RelayFocusFilter`), and restore their presence when it
+    /// ends. Does nothing unless sharing Focus status is on.
+    func applyFocusPresence(isFocused: Bool, statusMessage: String?) async {
+        guard isFocused, UserDefaults.standard.bool(forKey: Self.shareFocusStatusKey) else {
+            await endFocusPresence()
+            return
+        }
+        guard let client, let userId = client.userId else { return }
+        do {
+            if presenceBeforeFocus == nil {
+                presenceBeforeFocus = (try? await client.profile.presence(userId))
+                    ?? UserPresence(presence: .online)
+            }
+            let message = statusMessage.flatMap { $0.isEmpty ? nil : $0 }
+            try await client.profile.setPresence(userId, presence: .unavailable, statusMessage: message)
+            // Syncing would otherwise mark the user online again.
+            await client.sync.setPresence(.unavailable)
+            RelayLog.calls.info("Focus shown on Matrix: unavailable")
+        } catch {
+            RelayLog.calls.error("Focus presence failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Restore the presence a Focus replaced, e.g. when the Focus ends or
+    /// sharing Focus status is turned off.
+    func endFocusPresence() async {
+        guard let client, let userId = client.userId, let previous = presenceBeforeFocus else { return }
+        presenceBeforeFocus = nil
+        await client.sync.setPresence(nil)
+        do {
+            try await client.profile.setPresence(
+                userId, presence: previous.presence == .unavailable ? .online : previous.presence,
+                statusMessage: previous.statusMessage)
+            RelayLog.calls.info("Focus presence restored")
+        } catch {
+            RelayLog.calls.error("Focus presence restore failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     // MARK: - Ringing

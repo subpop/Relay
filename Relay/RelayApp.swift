@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import AppIntents
 import Intents
 import MatrixKit
 import MatrixRTC
@@ -169,6 +170,11 @@ struct RelayApp: App {
                 }
                 .task {
                     await setupNotifications()
+                }
+                .task {
+                    // Lets RelayFocusFilter reach the client when a Focus changes.
+                    let client = client
+                    AppDependencyManager.shared.add(dependency: client)
                 }
                 .task {
                     await DockBadgeController(client: client).run()
