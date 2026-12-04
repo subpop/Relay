@@ -404,7 +404,7 @@ final class CallViewModel: CallViewModelProtocol {
                 AudioManager.shared.inputDevice = device
                 selectedAudioInputID = savedAudio
             }
-            try await room.localParticipant.setMicrophone(enabled: true)
+            try await enableMicrophone()
             // The camera starts only when the user chose to join with video.
             let withVideo = callApplication.intent == .video
             if withVideo {
@@ -637,7 +637,7 @@ final class CallViewModel: CallViewModelProtocol {
         }
         await reconcileSubscriptions()
         if isLocalMicrophoneEnabled {
-            try await room.localParticipant.setMicrophone(enabled: true)
+            try await enableMicrophone()
         }
         if isLocalCameraEnabled {
             try await room.localParticipant.setCamera(
@@ -757,6 +757,18 @@ final class CallViewModel: CallViewModelProtocol {
         for subscription in subscriptions { await subscription.disconnect() }
         await room.disconnect()
         onEnd()
+    }
+
+    /// Publish the microphone, retrying once if it times out. Starting
+    /// macOS voice processing can take about as long as LiveKit's publish
+    /// timeout (5 s), so a first attempt sometimes misses it.
+    private func enableMicrophone() async throws {
+        do {
+            try await room.localParticipant.setMicrophone(enabled: true)
+        } catch let error as LiveKitError where error.type == .timedOut {
+            RelayLog.calls.info("Microphone publish timed out; retrying room=\(self.roomID, privacy: .private(mask: .hash))")
+            try await room.localParticipant.setMicrophone(enabled: true)
+        }
     }
 
     func disconnect() async {
