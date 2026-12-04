@@ -1698,6 +1698,8 @@ final class RelayClient {
     /// Apply Relay's Focus filter (`RelayFocusFilter`): run by the system
     /// when a Focus with it turns on or off, and at launch.
     func applyFocusFilter(silencesCalls: Bool, showsUnavailable: Bool, statusMessage: String?) async {
+        RelayLog.calls.info(
+            "Focus filter applied silencesCalls=\(silencesCalls, privacy: .public) showsUnavailable=\(showsUnavailable, privacy: .public)")
         callsSilencedByFocus = silencesCalls
         await applyFocusPresence(isFocused: showsUnavailable, statusMessage: statusMessage)
     }
