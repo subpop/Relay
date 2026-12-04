@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import AppKit
+import AVFoundation
 import MatrixKit
 import MatrixRTC
 import Observation
@@ -184,26 +185,34 @@ private final class RingingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
-/// Loops a ring pattern until stopped: two rings, then a pause.
+/// Loops the bundled ringtone (``CallRingNotification/ringtoneFileName``)
+/// until stopped. The file is a whole number of ring cycles, so it loops
+/// without a seam.
 @MainActor
 final class Ringtone {
-    private var task: Task<Void, Never>?
+    private var player: AVAudioPlayer?
 
     func start() {
-        guard task == nil else { return }
-        task = Task {
-            while !Task.isCancelled {
-                for _ in 0..<2 {
-                    NSSound(named: "Glass")?.play()
-                    try? await Task.sleep(for: .milliseconds(450))
-                }
-                try? await Task.sleep(for: .seconds(1.6))
-            }
+        guard player == nil else { return }
+        guard let url = Bundle.main.url(
+            forResource: CallRingNotification.ringtoneFileName, withExtension: nil)
+        else {
+            RelayLog.calls.error("Ringtone missing from the bundle")
+            return
+        }
+        do {
+            let player = try AVAudioPlayer(contentsOf: url)
+            player.numberOfLoops = -1
+            player.prepareToPlay()
+            player.play()
+            self.player = player
+        } catch {
+            RelayLog.calls.error("Ringtone failed to play: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     func stop() {
-        task?.cancel()
-        task = nil
+        player?.stop()
+        player = nil
     }
 }

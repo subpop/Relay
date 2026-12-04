@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import AVFoundation
 import Foundation
 import MatrixKit
 import os
-import RelayShared
 import UserNotifications
 
 /// An incoming call as a system notification, used while Relay isn't the
@@ -82,75 +80,11 @@ enum CallRingNotification {
 
     // MARK: - Ringtone
 
-    private static let ringtoneName = "RelayRing.caf"
-    /// Custom notification sounds must be shorter than 30 seconds.
-    private static let ringtoneLength: Double = 25
-    /// Two rings, then a pause, like `Ringtone`.
-    private static let ringOffsets: [Double] = [0, 0.45]
-    private static let ringPeriod: Double = 2.5
+    /// The bundled ringtone (`Ringtone.caf`, from
+    /// `scripts/generate-ringtone.swift`), shared with the ringing window.
+    nonisolated static let ringtoneFileName = "Ringtone.caf"
 
-    /// The ring pattern as a notification sound, built on first use from
-    /// the system Glass sound (system sounds can't ship in the bundle). It
-    /// goes in the app group's `Library/Sounds`, where notification sounds
-    /// are also looked up: the app container's `Library/Sounds` links to
-    /// the user's, which the sandbox can't write. The default sound if
-    /// that fails.
     private static func ringtone() -> UNNotificationSound {
-        guard let file = AppGroup.containerURL?.appending(path: "Library/Sounds/\(ringtoneName)") else {
-            return .default
-        }
-        if !FileManager.default.fileExists(atPath: file.path) {
-            do {
-                try writeRingtone(to: file)
-            } catch {
-                RelayLog.calls.error("Ringtone not built: \(error.localizedDescription, privacy: .public)")
-                return .default
-            }
-        }
-        return UNNotificationSound(named: UNNotificationSoundName(ringtoneName))
-    }
-
-    private static func writeRingtone(to file: URL) throws {
-        try FileManager.default.createDirectory(
-            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let source = try AVAudioFile(forReading: URL(filePath: "/System/Library/Sounds/Glass.aiff"))
-        let format = source.processingFormat
-        guard
-            let ring = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(source.length)),
-            let pattern = AVAudioPCMBuffer(
-                pcmFormat: format, frameCapacity: AVAudioFrameCount(ringtoneLength * format.sampleRate))
-        else { throw CocoaError(.fileWriteUnknown) }
-        try source.read(into: ring)
-        guard let ringSamples = ring.floatChannelData, let patternSamples = pattern.floatChannelData else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        pattern.frameLength = pattern.frameCapacity
-        let total = Int(pattern.frameLength)
-        for channel in 0..<Int(format.channelCount) {
-            patternSamples[channel].initialize(repeating: 0, count: total)
-        }
-        var cycleStart = 0.0
-        while cycleStart < ringtoneLength {
-            for offset in ringOffsets {
-                let start = Int((cycleStart + offset) * format.sampleRate)
-                let count = min(Int(ring.frameLength), total - start)
-                guard count > 0 else { continue }
-                for channel in 0..<Int(format.channelCount) {
-                    (patternSamples[channel] + start).update(from: ringSamples[channel], count: count)
-                }
-            }
-            cycleStart += ringPeriod
-        }
-        // 16-bit linear PCM, a format notification sounds accept.
-        let output = try AVAudioFile(forWriting: file, settings: [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: format.sampleRate,
-            AVNumberOfChannelsKey: format.channelCount,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false,
-        ])
-        try output.write(from: pattern)
+        UNNotificationSound(named: UNNotificationSoundName(ringtoneFileName))
     }
 }
