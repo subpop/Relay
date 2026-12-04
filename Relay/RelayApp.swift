@@ -201,7 +201,15 @@ struct RelayApp: App {
         let center = UNUserNotificationCenter.current()
         center.delegate = notificationDelegate
         notificationDelegate.client = client
-        _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        notificationDelegate.appActions = appActions
+        do {
+            let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+            RelayLog.calls.info("Notification authorization granted=\(granted, privacy: .public)")
+        } catch {
+            // Without it, notifications (including calls ringing while Relay
+            // is in the background) aren't shown.
+            RelayLog.calls.error("Notification authorization failed: \(error.localizedDescription, privacy: .public)")
+        }
 
         // Register the verification request notification category with an Accept action.
         let acceptAction = UNNotificationAction(
@@ -219,7 +227,9 @@ struct RelayApp: App {
             actions: [],
             intentIdentifiers: []
         )
-        center.setNotificationCategories([verificationCategory, roomMessageCategory])
+        center.setNotificationCategories([
+            verificationCategory, roomMessageCategory, CallRingNotification.category,
+        ])
     }
 
     /// Checks the app group container for a pending share from the share extension.
@@ -635,6 +645,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     nonisolated static let roomMessageCategoryIdentifier = "ROOM_MESSAGE"
 
     weak var client: RelayClient?
+    weak var appActions: AppActions?
 
     /// Show notifications even when the app is in the foreground.
     ///
@@ -668,6 +679,14 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
             return
         }
 
+        if content.categoryIdentifier == CallRingNotification.categoryIdentifier {
+            await handleCallResponse(
+                response.actionIdentifier,
+                roomId: content.userInfo[CallRingNotification.roomIdKey] as? String,
+                inviteId: content.userInfo[CallRingNotification.inviteIdKey] as? String)
+            return
+        }
+
         if content.categoryIdentifier == Self.roomMessageCategoryIdentifier {
             let roomId = content.userInfo["roomId"] as? String
             await MainActor.run {
@@ -681,6 +700,31 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
                 }
             }
             return
+        }
+    }
+
+    /// Accept or decline an incoming call from its notification. Clicking
+    /// the notification itself just brings Relay forward, where the ring
+    /// moves into the ringing window.
+    @MainActor
+    private func handleCallResponse(_ action: String, roomId: String?, inviteId: String?) async {
+        guard
+            let client, let roomId, let inviteId,
+            let ring = client.activeRings[RoomId(unchecked: roomId)],
+            ring.id == EventId(unchecked: inviteId)
+        else { return }
+        switch action {
+        case CallRingNotification.acceptVideoActionIdentifier,
+             CallRingNotification.acceptAudioActionIdentifier:
+            client.dismissRing(ring)
+            appActions?.acceptedRing = AcceptedRing(
+                roomId: ring.roomId,
+                intent: action == CallRingNotification.acceptVideoActionIdentifier ? .video : .audio)
+            NSApp.activate()
+        case CallRingNotification.declineActionIdentifier:
+            await client.declineRing(ring)
+        default:
+            NSApp.activate()
         }
     }
 }

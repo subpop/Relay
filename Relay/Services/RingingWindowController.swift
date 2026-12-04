@@ -16,10 +16,14 @@ import AppKit
 import MatrixKit
 import MatrixRTC
 import Observation
+import os
 import SwiftUI
 
-/// Shows ``RelayClient/incomingRing`` in a floating ringing window and
-/// plays the ringtone while it rings.
+/// Rings for ``RelayClient/incomingRing``: in a floating ringing window
+/// with a looping ringtone while Relay is the active app, otherwise as a
+/// system notification so macOS applies the user's Focus
+/// (``CallRingNotification``). Switching to Relay while a notification
+/// rings, e.g. by clicking it, moves the ring into the window.
 ///
 /// The window is an `NSPanel` rather than a SwiftUI scene so it can float
 /// above other apps, including full-screen ones, on every Space, without
@@ -31,6 +35,8 @@ final class RingingWindowController {
     private let appActions: AppActions
     private var panel: NSPanel?
     private var shownRingId: EventId?
+    /// The ring is showing as a notification rather than the window.
+    private var isRingingInNotification = false
     private let ringtone = Ringtone()
 
     init(client: RelayClient, callManager: CallManager, appActions: AppActions) {
@@ -42,6 +48,13 @@ final class RingingWindowController {
     /// Follows the ringing invite until the surrounding task is cancelled.
     func run() async {
         let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let activation = Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(
+                named: NSApplication.didBecomeActiveNotification)
+            {
+                self?.moveRingIntoWindow()
+            }
+        }
         await withTaskCancellationHandler {
             observe(continuation)
             for await _ in stream {
@@ -50,6 +63,7 @@ final class RingingWindowController {
         } onCancel: {
             continuation.finish()
         }
+        activation.cancel()
         close()
     }
 
@@ -69,12 +83,37 @@ final class RingingWindowController {
         }
         guard ring.id != shownRingId else { return }
         shownRingId = ring.id
-        show(ring)
-        ringtone.start()
+        if NSApp.isActive {
+            RelayLog.calls.info("Ringing in the ringing window room=\(ring.roomId.value, privacy: .private(mask: .hash))")
+            ringInWindow(ring)
+        } else {
+            RelayLog.calls.info("Ringing through a notification room=\(ring.roomId.value, privacy: .private(mask: .hash))")
+            isRingingInNotification = true
+            Task { await CallRingNotification.post(ring) }
+        }
+    }
+
+    /// Show the ringing window, with the ringtone unless `isSilenced`.
+    private func ringInWindow(_ ring: IncomingRing, isSilenced: Bool = false) {
+        show(ring, isSilenced: isSilenced)
+        if !isSilenced { ringtone.start() }
         AccessibilityNotification.Announcement(String(
             localized: "\(ring.title) is calling",
             comment: "VoiceOver announcement when a call rings; the placeholder is the caller or room"))
             .post()
+    }
+
+    /// Relay became active while a notification rings: show the call in
+    /// the window, without the ringtone. Relay can't tell whether a Focus
+    /// silenced the notification, so only macOS decides whether it rings.
+    private func moveRingIntoWindow() {
+        guard isRingingInNotification, let ring = client.incomingRing, ring.id == shownRingId,
+              !callManager.hasActiveCall
+        else { return }
+        RelayLog.calls.info("Ring moved into the ringing window room=\(ring.roomId.value, privacy: .private(mask: .hash))")
+        isRingingInNotification = false
+        CallRingNotification.remove(ring.id)
+        ringInWindow(ring, isSilenced: true)
     }
 
     private func show(_ ring: IncomingRing, isSilenced: Bool = false) {
@@ -122,7 +161,9 @@ final class RingingWindowController {
     private func close() {
         ringtone.stop()
         panel?.orderOut(nil)
+        if let shownRingId { CallRingNotification.remove(shownRingId) }
         shownRingId = nil
+        isRingingInNotification = false
     }
 
     private func accept(_ ring: IncomingRing, intent: CallApplication.Intent) {
