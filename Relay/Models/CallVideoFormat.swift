@@ -44,6 +44,14 @@ enum CallVideoFormat: String, CaseIterable, Identifiable {
         }
     }
 
+    /// The tallest camera picture to send: as much as the camera gives, up
+    /// to 4K, in the codecs the Mac encodes in hardware; 720p in VP8, which
+    /// it encodes in software. LiveKit scales down from there for viewers
+    /// and networks that need less.
+    var maxCameraHeight: Int {
+        codecName(isScreenShare: false) == "vp8" ? 720 : 2160
+    }
+
     /// The LiveKit codec name to send a camera or a screen share in.
     func codecName(isScreenShare: Bool) -> String {
         switch self {

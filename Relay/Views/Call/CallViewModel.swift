@@ -942,7 +942,16 @@ final class CallViewModel: CallViewModelProtocol {
         let codec = codec
             ?? VideoCodec.from(name: CallVideoFormat.current.codecName(isScreenShare: isScreenShare))
             ?? .vp8
-        return VideoPublishOptions(preferredCodec: codec, preferredBackupCodec: codec == .vp8 ? nil : .vp8)
+        // Hardware-encoded cameras send up to 4K, so their lower simulcast
+        // layers are 360p and 720p rather than LiveKit's 180p and 360p:
+        // mid-size tiles don't drop to 360p.
+        let layers = !isScreenShare && codec != .vp8
+            ? [VideoParameters.presetH360_169, .presetH720_169]
+            : []
+        return VideoPublishOptions(
+            simulcastLayers: layers,
+            preferredCodec: codec,
+            preferredBackupCodec: codec == .vp8 ? nil : .vp8)
     }
 
     /// Runs `publish` with the chosen codec's options, and again with VP8's
@@ -1021,11 +1030,14 @@ final class CallViewModel: CallViewModelProtocol {
         )
     }
 
-    /// Capture options pinned to the selected device, or `nil` to let LiveKit
-    /// use the system default.
-    private func selectedCameraCaptureOptions() -> CameraCaptureOptions? {
-        guard let id = selectedCameraID, let device = cameraDevicesByID[id] else { return nil }
-        return CameraCaptureOptions(device: device)
+    /// Captures from the chosen camera (else LiveKit's default) in its
+    /// largest 30 fps format up to the video format's maximum: LiveKit
+    /// picks the format nearest the requested size.
+    private func selectedCameraCaptureOptions() -> CameraCaptureOptions {
+        let height = Int32(CallVideoFormat.current.maxCameraHeight)
+        return CameraCaptureOptions(
+            device: selectedCameraID.flatMap { cameraDevicesByID[$0] },
+            dimensions: Dimensions(width: height * 16 / 9, height: height))
     }
 
     /// The `uniqueID` of the camera the local video track is currently

@@ -35,6 +35,13 @@ struct CallVideoFormatTests {
         }
     }
 
+    @Test func hardwareFormatsSendTheCameraUpTo4K() {
+        #expect(CallVideoFormat.automatic.maxCameraHeight == 720)
+        #expect(CallVideoFormat.vp8.maxCameraHeight == 720)
+        #expect(CallVideoFormat.h264.maxCameraHeight == 2160)
+        #expect(CallVideoFormat.hevc.maxCameraHeight == 2160)
+    }
+
     @Test func hevcIsSentAsH265() {
         #expect(VideoCodec.from(name: CallVideoFormat.hevc.codecName(isScreenShare: false)) == .h265)
     }
