@@ -161,6 +161,12 @@ struct CallView: View {
 
     /// The `UserDefaults` key for ``fillsVideo``.
     nonisolated static let fillsVideoKey = "calling.fillsVideo"
+    /// The corner the self view floats in; dragging it snaps to another.
+    @AppStorage(SelfViewCorner.defaultsKey) private var selfViewCorner = SelfViewCorner.bottomTrailing
+    /// How far the self view is being dragged.
+    @GestureState private var selfViewDrag: CGSize = .zero
+    /// The connected view's size, to find the corner a drag ends nearest.
+    @State private var callAreaSize: CGSize = .zero
     /// Strip feeds scrolled out of view: they show no video, so LiveKit
     /// pauses receiving it.
     @State private var hiddenStripFeedIDs: Set<String> = []
@@ -308,22 +314,41 @@ struct CallView: View {
                 }
             }
 
-            // Self-view PiP — always present, always bottom-right.
+            // Self-view PiP — always present, in the user's chosen corner.
+            // Drag it to snap to another corner, or use its context menu.
             if let localID = viewModel.localParticipantID {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 8) {
-                            if viewModel.isLocalScreenShareEnabled {
-                                sharingChip
-                            }
-                            selfViewPiP(id: localID)
-                        }
+                let corner = selfViewCorner
+                VStack(alignment: corner.alignment.horizontal, spacing: 8) {
+                    if viewModel.isLocalScreenShareEnabled, !corner.isTop {
+                        sharingChip
+                    }
+                    selfViewPiP(id: localID)
+                    if viewModel.isLocalScreenShareEnabled, corner.isTop {
+                        sharingChip
                     }
                 }
+                .offset(selfViewDrag)
+                .gesture(
+                    DragGesture(coordinateSpace: .named(Self.callAreaSpace))
+                        .updating($selfViewDrag) { value, drag, _ in
+                            drag = value.translation
+                        }
+                        .onEnded { value in
+                            selfViewCorner = .nearest(to: value.predictedEndLocation, in: callAreaSize)
+                        }
+                )
+                .contextMenu {
+                    ForEach(SelfViewCorner.allCases) { option in
+                        Button(option.moveTitle) { selfViewCorner = option }
+                            .disabled(option == corner)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner.alignment)
                 .padding(12)
-                .padding(.bottom, 72)
+                // Clear of the control bar at the bottom, and of the strip of
+                // other feeds above a shared screen at the top.
+                .padding(.bottom, corner.isTop ? 0 : 72)
+                .padding(.top, corner.isTop && stage.main != nil ? 98 : 0)
             }
 
             // Floating control bar at bottom (always visible).
@@ -350,7 +375,12 @@ struct CallView: View {
         // every transaction propagated through this subtree, so structural
         // changes happen instantly with no animator running during layout.
         .transaction { $0.animation = nil }
+        .coordinateSpace(.named(Self.callAreaSpace))
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { callAreaSize = $0 }
     }
+
+    /// The connected view's coordinate space, for self-view drags.
+    private static let callAreaSpace = "callArea"
 
     // MARK: - Primary Video
 
