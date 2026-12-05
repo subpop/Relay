@@ -155,6 +155,9 @@ struct CallView: View {
     @State private var visibleConnectingPhase: String?
     /// The feed the user clicked to show in the main area.
     @State private var pinnedFeedID: String?
+    /// Strip feeds scrolled out of view: they show no video, so LiveKit
+    /// pauses receiving it.
+    @State private var hiddenStripFeedIDs: Set<String> = []
     // NOTE: The earlier implementation auto-hid the control bar after a
     // timeout using a `controlsVisible` @State + `.animation(.easeInOut(..),
     // value: controlsVisible)` on the control bar's opacity, plus a
@@ -409,9 +412,18 @@ struct CallView: View {
                 HStack(spacing: 8) {
                     ForEach(others) { feed in
                         pinButton(for: feed) {
-                            ParticipantTile(viewModel: viewModel, participant: feed, isCompact: true)
+                            ParticipantTile(
+                                viewModel: viewModel, participant: feed, isCompact: true,
+                                showsVideo: !hiddenStripFeedIDs.contains(feed.id))
                         }
                         .frame(width: 160, height: 90)
+                        .onScrollVisibilityChange(threshold: 0.01) { isVisible in
+                            if isVisible {
+                                hiddenStripFeedIDs.remove(feed.id)
+                            } else {
+                                hiddenStripFeedIDs.insert(feed.id)
+                            }
+                        }
                         .id(feed.id)
                     }
                 }
@@ -968,6 +980,9 @@ private struct ParticipantTile: View {
     /// Whether the tile shows its participant's captions; the main area
     /// shows everyone's instead.
     var showsCaptions = true
+    /// Whether the tile shows video. Without a video view, LiveKit stops
+    /// receiving the feed.
+    var showsVideo = true
 
     private static let cornerRadius: CGFloat = 14
     /// Aspect used for camera-off tiles or before the first frame arrives.
@@ -997,7 +1012,7 @@ private struct ParticipantTile: View {
                 )
             )
 
-            if participant.isCameraEnabled {
+            if showsVideo, participant.isCameraEnabled {
                 VideoRendererView(viewModel: viewModel, participantID: participant.id) {
                     placeholder
                 }
