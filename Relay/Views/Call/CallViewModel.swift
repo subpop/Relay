@@ -420,7 +420,11 @@ final class CallViewModel: CallViewModelProtocol {
             // The camera starts only when the user chose to join with video.
             let withVideo = callApplication.intent == .video
             if withVideo {
-                try await room.localParticipant.setCamera(enabled: true, captureOptions: selectedCameraCaptureOptions())
+                let captureOptions = selectedCameraCaptureOptions()
+                try await publishingVideo(isScreenShare: false) { options in
+                    try await room.localParticipant.setCamera(
+                        enabled: true, captureOptions: captureOptions, publishOptions: options)
+                }
                 // Reflect whichever device actually started so the picker
                 // checkmark is correct even when we defaulted.
                 if selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
@@ -652,13 +656,18 @@ final class CallViewModel: CallViewModelProtocol {
             try await enableMicrophone()
         }
         if isLocalCameraEnabled {
-            try await room.localParticipant.setCamera(
-                enabled: true, captureOptions: selectedCameraCaptureOptions())
+            let captureOptions = selectedCameraCaptureOptions()
+            try await publishingVideo(isScreenShare: false) { options in
+                try await room.localParticipant.setCamera(
+                    enabled: true, captureOptions: captureOptions, publishOptions: options)
+            }
         }
         // Disconnecting unpublished the share; the capture kept running.
         if let screenShare, isLocalScreenShareEnabled {
-            screenSharePublication = try await room.localParticipant.publish(
-                videoTrack: screenShare.makeTrack(), options: Self.screenSharePublishOptions)
+            let track = try await screenShare.makeTrack()
+            screenSharePublication = try await publishingVideo(isScreenShare: true) { options in
+                try await room.localParticipant.publish(videoTrack: track, options: options)
+            }
         }
         syncParticipants(trackChanged: true)
         videoTrackRevision += 1
@@ -756,7 +765,7 @@ final class CallViewModel: CallViewModelProtocol {
 
     private static func roomOptions(keyProvider: BaseKeyProvider?) -> RoomOptions {
         RoomOptions(
-            defaultVideoPublishOptions: VideoPublishOptions(preferredCodec: .vp8),
+            defaultVideoPublishOptions: videoPublishOptions(isScreenShare: false),
             defaultAudioPublishOptions: AudioPublishOptions(dtx: true, red: false),
             adaptiveStream: true,
             dynacast: true,
@@ -866,10 +875,15 @@ final class CallViewModel: CallViewModelProtocol {
 
     func toggleCamera() async throws {
         let enabled = !isLocalCameraEnabled
-        try await room.localParticipant.setCamera(
-            enabled: enabled,
-            captureOptions: enabled ? selectedCameraCaptureOptions() : nil
-        )
+        if enabled {
+            let captureOptions = selectedCameraCaptureOptions()
+            try await publishingVideo(isScreenShare: false) { options in
+                try await room.localParticipant.setCamera(
+                    enabled: true, captureOptions: captureOptions, publishOptions: options)
+            }
+        } else {
+            try await room.localParticipant.setCamera(enabled: false)
+        }
         isLocalCameraEnabled = enabled
         if enabled, selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
         // MSC4196: the membership's intent follows whether we send video.
@@ -898,8 +912,9 @@ final class CallViewModel: CallViewModelProtocol {
                 await controller.stop()
                 return
             }
-            screenSharePublication = try await room.localParticipant.publish(
-                videoTrack: track, options: Self.screenSharePublishOptions)
+            screenSharePublication = try await publishingVideo(isScreenShare: true) { options in
+                try await room.localParticipant.publish(videoTrack: track, options: options)
+            }
         } catch {
             if screenShare === controller { await stopScreenShare() }
             if error is CancellationError { return }
@@ -917,10 +932,34 @@ final class CallViewModel: CallViewModelProtocol {
         }
     }
 
-    /// Shares use H.264, which Macs encode and decode in hardware. VP8, the
-    /// camera's codec, is software-only on the Mac, and a full-resolution
-    /// share in it keeps the CPU busy on both ends.
-    private static let screenSharePublishOptions = VideoPublishOptions(preferredCodec: .h264)
+    // MARK: - Video codec
+
+    /// Options sending a camera or screen share in the codec chosen in
+    /// Settings (``CallVideoFormat``), or `codec`. The call server forwards
+    /// video as sent, so VP8 is offered as a backup it can ask for when a
+    /// viewer can't decode the chosen codec.
+    private static func videoPublishOptions(isScreenShare: Bool, codec: VideoCodec? = nil) -> VideoPublishOptions {
+        let codec = codec
+            ?? VideoCodec.from(name: CallVideoFormat.current.codecName(isScreenShare: isScreenShare))
+            ?? .vp8
+        return VideoPublishOptions(preferredCodec: codec, preferredBackupCodec: codec == .vp8 ? nil : .vp8)
+    }
+
+    /// Runs `publish` with the chosen codec's options, and again with VP8's
+    /// if the call server hasn't enabled that codec.
+    @discardableResult
+    private func publishingVideo<Result>(
+        isScreenShare: Bool, _ publish: (VideoPublishOptions) async throws -> Result
+    ) async throws -> Result {
+        let options = Self.videoPublishOptions(isScreenShare: isScreenShare)
+        do {
+            return try await publish(options)
+        } catch let error as LiveKitError where error.type == .codecNotSupported && options.preferredCodec != .vp8 {
+            RelayLog.calls.warning(
+                "Call server doesn't support \(options.preferredCodec?.name ?? "", privacy: .public); sending VP8 room=\(self.roomID, privacy: .private(mask: .hash))")
+            return try await publish(Self.videoPublishOptions(isScreenShare: isScreenShare, codec: .vp8))
+        }
+    }
 
     /// Ends the share and unpublishes it. Safe when not sharing.
     private func stopScreenShare() async {
