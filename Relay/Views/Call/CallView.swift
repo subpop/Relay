@@ -351,7 +351,7 @@ struct CallView: View {
     @ViewBuilder
     private var primaryVideo: some View {
         if let firstRemote = viewModel.participants.first {
-            VideoRendererView(viewModel: viewModel, participantID: firstRemote.id) {
+            FittedVideoView(viewModel: viewModel, participantID: firstRemote.id) {
                 participantPlaceholder(firstRemote)
             }
             .id(firstRemote.id)
@@ -972,6 +972,30 @@ private struct VideoRendererView<Placeholder: View>: View {
         let _ = viewModel.videoTrackRevision
         if let videoView = viewModel.makeVideoView(for: participantID) {
             videoView
+        } else {
+            placeholder()
+        }
+    }
+}
+
+/// The one-to-one view's video, sized to the video's own shape and
+/// centred. Filling a window of another shape would crop the picture and
+/// enlarge what's left (a 16:9 camera in a tall window loses most of its
+/// width and is magnified more than twice); fitted, the whole picture shows
+/// at close to its own resolution. Isolates `videoTrackRevision` like
+/// ``VideoRendererView``.
+private struct FittedVideoView<Placeholder: View>: View {
+    let viewModel: any CallViewModelProtocol
+    let participantID: String
+    @ViewBuilder let placeholder: () -> Placeholder
+
+    var body: some View {
+        let _ = viewModel.videoTrackRevision
+        if let aspect = viewModel.videoAspectRatio(for: participantID),
+           let videoView = viewModel.makeVideoView(for: participantID) {
+            videoView
+                .aspectRatio(aspect, contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             placeholder()
         }
