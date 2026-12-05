@@ -1021,9 +1021,13 @@ private struct FittedVideoView<Placeholder: View>: View {
         let _ = viewModel.videoTrackRevision
         if let aspect = viewModel.videoAspectRatio(for: participantID),
            let videoView = viewModel.makeVideoView(for: participantID) {
-            videoView
-                .aspectRatio(aspect, contentMode: fills ? .fill : .fit)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // The clear base takes exactly the space offered, so a filled
+            // video overflows inside it and is clipped, rather than growing
+            // the layout the self view and controls sit in.
+            Color.clear
+                .overlay {
+                    videoView.aspectRatio(aspect, contentMode: fills ? .fill : .fit)
+                }
                 .clipped()
         } else {
             placeholder()
