@@ -421,10 +421,10 @@ final class CallViewModel: CallViewModelProtocol {
             // The camera starts only when the user chose to join with video.
             let withVideo = callApplication.intent == .video
             if withVideo {
-                let captureOptions = selectedCameraCaptureOptions()
-                try await publishingVideo(isScreenShare: false) { options in
+                let camera = await cameraCapture()
+                try await publishingVideo(isScreenShare: false, cameraBitrate: camera.bitrate) { options in
                     try await room.localParticipant.setCamera(
-                        enabled: true, captureOptions: captureOptions, publishOptions: options)
+                        enabled: true, captureOptions: camera.options, publishOptions: options)
                 }
                 // Reflect whichever device actually started so the picker
                 // checkmark is correct even when we defaulted.
@@ -657,10 +657,10 @@ final class CallViewModel: CallViewModelProtocol {
             try await enableMicrophone()
         }
         if isLocalCameraEnabled {
-            let captureOptions = selectedCameraCaptureOptions()
-            try await publishingVideo(isScreenShare: false) { options in
+            let camera = await cameraCapture()
+            try await publishingVideo(isScreenShare: false, cameraBitrate: camera.bitrate) { options in
                 try await room.localParticipant.setCamera(
-                    enabled: true, captureOptions: captureOptions, publishOptions: options)
+                    enabled: true, captureOptions: camera.options, publishOptions: options)
             }
         }
         // Disconnecting unpublished the share; the capture kept running.
@@ -880,10 +880,10 @@ final class CallViewModel: CallViewModelProtocol {
     func toggleCamera() async throws {
         let enabled = !isLocalCameraEnabled
         if enabled {
-            let captureOptions = selectedCameraCaptureOptions()
-            try await publishingVideo(isScreenShare: false) { options in
+            let camera = await cameraCapture()
+            try await publishingVideo(isScreenShare: false, cameraBitrate: camera.bitrate) { options in
                 try await room.localParticipant.setCamera(
-                    enabled: true, captureOptions: captureOptions, publishOptions: options)
+                    enabled: true, captureOptions: camera.options, publishOptions: options)
             }
         } else {
             try await room.localParticipant.setCamera(enabled: false)
@@ -941,18 +941,27 @@ final class CallViewModel: CallViewModelProtocol {
     /// Options sending a camera or screen share in the codec chosen in
     /// Settings (``CallVideoFormat``), or `codec`. The call server forwards
     /// video as sent, so VP8 is offered as a backup it can ask for when a
-    /// viewer can't decode the chosen codec.
-    private static func videoPublishOptions(isScreenShare: Bool, codec: VideoCodec? = nil) -> VideoPublishOptions {
-        let codec = codec
-            ?? VideoCodec.from(name: CallVideoFormat.current.codecName)
-            ?? .vp8
+    /// viewer can't decode the chosen codec. A camera with a
+    /// `cameraBitrate` is sent at up to that rate.
+    private static func videoPublishOptions(
+        isScreenShare: Bool, cameraBitrate: Int? = nil, codec: VideoCodec? = nil
+    ) -> VideoPublishOptions {
+        let format = CallVideoFormat.current
+        let codec = codec ?? VideoCodec.from(name: format.codecName) ?? .vp8
         // Hardware-encoded cameras send up to 4K, so their lower simulcast
         // layers are 360p and 720p rather than LiveKit's 180p and 360p:
         // mid-size tiles don't drop to 360p.
-        let layers = !isScreenShare && codec != .vp8
-            ? [VideoParameters.presetH360_169, .presetH720_169]
+        let layers: [VideoParameters] = !isScreenShare && cameraBitrate != nil
+            ? [360, 720].compactMap { height in
+                format.cameraBitrate(height: height).map {
+                    VideoParameters(
+                        dimensions: Dimensions(width: Int32(height * 16 / 9), height: Int32(height)),
+                        encoding: VideoEncoding(maxBitrate: $0, maxFps: 30))
+                }
+            }
             : []
         return VideoPublishOptions(
+            encoding: cameraBitrate.map { VideoEncoding(maxBitrate: $0, maxFps: 30) },
             simulcastLayers: layers,
             preferredCodec: codec,
             preferredBackupCodec: codec == .vp8 ? nil : .vp8)
@@ -962,9 +971,9 @@ final class CallViewModel: CallViewModelProtocol {
     /// if the call server hasn't enabled that codec.
     @discardableResult
     private func publishingVideo<Result>(
-        isScreenShare: Bool, _ publish: (VideoPublishOptions) async throws -> Result
+        isScreenShare: Bool, cameraBitrate: Int? = nil, _ publish: (VideoPublishOptions) async throws -> Result
     ) async throws -> Result {
-        let options = Self.videoPublishOptions(isScreenShare: isScreenShare)
+        let options = Self.videoPublishOptions(isScreenShare: isScreenShare, cameraBitrate: cameraBitrate)
         do {
             return try await publish(options)
         } catch let error as LiveKitError where error.type == .codecNotSupported && options.preferredCodec != .vp8 {
@@ -1022,7 +1031,12 @@ final class CallViewModel: CallViewModelProtocol {
         if let publication = room.localParticipant.localVideoTracks.first(where: { $0.source == .camera }),
             let track = publication.track as? LocalVideoTrack,
             let capturer = track.capturer as? CameraCapturer {
-            let newOptions = capturer.options.copyWith(device: .value(avDevice as AVCaptureDevice?))
+            // The new camera may capture larger or smaller; the bitrate
+            // stays as published until the camera is next turned on.
+            let size = CallVideoFormat.current.cameraCaptureSize(from: Self.formats(of: avDevice))
+            let newOptions = capturer.options.copyWith(
+                device: .value(avDevice as AVCaptureDevice?),
+                dimensions: size.map { .value(Dimensions(width: Int32($0.width), height: Int32($0.height))) } ?? .absent)
             _ = try await capturer.set(options: newOptions)
             if let localID = localParticipantID {
                 videoViewCache.removeValue(forKey: localID)
@@ -1034,14 +1048,33 @@ final class CallViewModel: CallViewModelProtocol {
         )
     }
 
-    /// Captures from the chosen camera (else LiveKit's default) in its
-    /// largest 30 fps format up to the video format's maximum: LiveKit
-    /// picks the format nearest the requested size.
-    private func selectedCameraCaptureOptions() -> CameraCaptureOptions {
-        let height = Int32(CallVideoFormat.current.maxCameraHeight)
-        return CameraCaptureOptions(
-            device: selectedCameraID.flatMap { cameraDevicesByID[$0] },
-            dimensions: Dimensions(width: height * 16 / 9, height: height))
+    /// The chosen camera (else the first, as LiveKit would pick), captured
+    /// in its largest 30 fps format the video format allows, and the
+    /// bitrate to send that size at.
+    private func cameraCapture() async -> (options: CameraCaptureOptions, bitrate: Int?) {
+        let device = if let id = selectedCameraID, let device = cameraDevicesByID[id] {
+            device
+        } else {
+            (try? await CameraCapturer.captureDevices())?.first
+        }
+        let format = CallVideoFormat.current
+        let size = device.flatMap { format.cameraCaptureSize(from: Self.formats(of: $0)) }
+        let height = size?.height ?? 720
+        return (
+            CameraCaptureOptions(
+                device: device,
+                dimensions: Dimensions(width: Int32(size?.width ?? 1280), height: Int32(height))),
+            format.cameraBitrate(height: height))
+    }
+
+    /// The sizes and top frame rates `device` captures at.
+    private static func formats(of device: AVCaptureDevice) -> [CameraFormat] {
+        device.formats.map { format in
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return CameraFormat(
+                width: Int(size.width), height: Int(size.height),
+                maxFrameRate: format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0)
+        }
     }
 
     /// The `uniqueID` of the camera the local video track is currently

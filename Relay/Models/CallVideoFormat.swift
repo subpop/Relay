@@ -49,6 +49,32 @@ enum CallVideoFormat: String, CaseIterable, Identifiable {
         self == .vp8 ? 720 : 2160
     }
 
+    /// The size to capture a camera offering `formats` at: its largest
+    /// 16:9 format that runs at 30 fps within ``maxCameraHeight``, else its
+    /// largest such format of any shape. Nil when none runs at 30 fps.
+    func cameraCaptureSize(from formats: [CameraFormat]) -> CameraFormat? {
+        let usable = formats.filter { $0.maxFrameRate >= 30 && $0.height <= maxCameraHeight }
+        let widescreen = usable.filter { abs(Double($0.width) / Double($0.height) - 16.0 / 9.0) < 0.05 }
+        let byArea: (CameraFormat, CameraFormat) -> Bool = { $0.width * $0.height < $1.width * $1.height }
+        return widescreen.max(by: byArea) ?? usable.max(by: byArea)
+    }
+
+    /// The most bits per second to send camera video `height` pixels tall
+    /// at 30 fps, in the hardware codecs; nil in VP8, which keeps LiveKit's
+    /// lower presets to spare the CPU. Well above LiveKit's presets (3 Mbps
+    /// at 1080p), which visibly soften detail; congestion control still
+    /// sends less when the network can't carry it.
+    func cameraBitrate(height: Int) -> Int? {
+        guard self != .vp8 else { return nil }
+        return switch height {
+        case ...360: 600_000
+        case ...720: 2_500_000
+        case ...1080: 6_000_000
+        case ...1440: 10_000_000
+        default: 16_000_000
+        }
+    }
+
     /// The LiveKit codec name to send video in.
     var codecName: String {
         switch self {
@@ -57,4 +83,11 @@ enum CallVideoFormat: String, CaseIterable, Identifiable {
         case .vp8: "vp8"
         }
     }
+}
+
+/// A camera capture format's size and top frame rate.
+struct CameraFormat: Equatable {
+    let width: Int
+    let height: Int
+    let maxFrameRate: Double
 }
