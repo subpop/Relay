@@ -658,7 +658,7 @@ final class CallViewModel: CallViewModelProtocol {
         // Disconnecting unpublished the share; the capture kept running.
         if let screenShare, isLocalScreenShareEnabled {
             screenSharePublication = try await room.localParticipant.publish(
-                videoTrack: screenShare.makeTrack())
+                videoTrack: screenShare.makeTrack(), options: Self.screenSharePublishOptions)
         }
         syncParticipants(trackChanged: true)
         videoTrackRevision += 1
@@ -898,7 +898,8 @@ final class CallViewModel: CallViewModelProtocol {
                 await controller.stop()
                 return
             }
-            screenSharePublication = try await room.localParticipant.publish(videoTrack: track)
+            screenSharePublication = try await room.localParticipant.publish(
+                videoTrack: track, options: Self.screenSharePublishOptions)
         } catch {
             if screenShare === controller { await stopScreenShare() }
             if error is CancellationError { return }
@@ -915,6 +916,11 @@ final class CallViewModel: CallViewModelProtocol {
             }
         }
     }
+
+    /// Shares use H.264, which Macs encode and decode in hardware. VP8, the
+    /// camera's codec, is software-only on the Mac, and a full-resolution
+    /// share in it keeps the CPU busy on both ends.
+    private static let screenSharePublishOptions = VideoPublishOptions(preferredCodec: .h264)
 
     /// Ends the share and unpublishes it. Safe when not sharing.
     private func stopScreenShare() async {
