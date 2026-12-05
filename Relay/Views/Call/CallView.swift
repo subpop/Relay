@@ -439,70 +439,70 @@ struct CallView: View {
 
     @ViewBuilder
     private var controlBar: some View {
-        HStack(spacing: 20) {
-            // Microphone: split control (toggle + source menu) when more than
-            // one input is available, otherwise a plain toggle.
-            if viewModel.availableAudioInputs.count > 1 {
-                micSplitControl
-            } else {
-                controlButton(
-                    icon: viewModel.isLocalMicrophoneEnabled ? "mic.fill" : "mic.slash.fill",
-                    isActive: viewModel.isLocalMicrophoneEnabled,
-                    help: viewModel.isLocalMicrophoneEnabled ? "Mute" : "Unmute"
-                ) {
-                    Task { try? await viewModel.toggleMicrophone() }
+        // Each control is its own Liquid Glass shape; the container renders
+        // them together so they read as one floating group over the video.
+        GlassEffectContainer {
+            HStack(spacing: 20) {
+                // Microphone: split control (toggle + source menu) when more than
+                // one input is available, otherwise a plain toggle.
+                if viewModel.availableAudioInputs.count > 1 {
+                    micSplitControl
+                } else {
+                    controlButton(
+                        icon: viewModel.isLocalMicrophoneEnabled ? "mic.fill" : "mic.slash.fill",
+                        isActive: viewModel.isLocalMicrophoneEnabled,
+                        help: viewModel.isLocalMicrophoneEnabled ? "Mute" : "Unmute"
+                    ) {
+                        Task { try? await viewModel.toggleMicrophone() }
+                    }
                 }
-            }
 
-            // Camera: split control (toggle + source menu) when more than one
-            // camera is available, otherwise a plain toggle.
-            if viewModel.availableCameras.count > 1 {
-                cameraSplitControl
-            } else {
-                controlButton(
-                    icon: viewModel.isLocalCameraEnabled ? "video.fill" : "video.slash.fill",
-                    isActive: viewModel.isLocalCameraEnabled,
-                    help: viewModel.isLocalCameraEnabled ? "Camera Off" : "Camera On"
-                ) {
-                    Task { try? await viewModel.toggleCamera() }
+                // Camera: split control (toggle + source menu) when more than one
+                // camera is available, otherwise a plain toggle.
+                if viewModel.availableCameras.count > 1 {
+                    cameraSplitControl
+                } else {
+                    controlButton(
+                        icon: viewModel.isLocalCameraEnabled ? "video.fill" : "video.slash.fill",
+                        isActive: viewModel.isLocalCameraEnabled,
+                        help: viewModel.isLocalCameraEnabled ? "Camera Off" : "Camera On"
+                    ) {
+                        Task { try? await viewModel.toggleCamera() }
+                    }
                 }
-            }
 
-            // Live captions toggle (on-device speech-to-text via SpeechAnalyzer)
-            Button {
-                let next = !viewModel.isCaptionsEnabled
-                Task { await viewModel.setCaptionsEnabled(next) }
-            } label: {
-                Image(systemName: viewModel.isCaptionsEnabled ? "captions.bubble.fill" : "captions.bubble.fill")
-                    .font(.title3)
-                    .foregroundStyle(viewModel.isCaptionsEnabled ? .black : .white)
-                    .frame(width: 44, height: 44)
-                    .background(
-                        viewModel.isCaptionsEnabled ? Color.white : Color.white.opacity(0.15),
-                        in: Circle()
-                    )
-            }
-            .buttonStyle(.plain)
-            .help(viewModel.isCaptionsEnabled ? "Hide Captions" : "Show Captions")
+                // Live captions toggle (on-device speech-to-text via SpeechAnalyzer)
+                Button {
+                    let next = !viewModel.isCaptionsEnabled
+                    Task { await viewModel.setCaptionsEnabled(next) }
+                } label: {
+                    Image(systemName: viewModel.isCaptionsEnabled ? "captions.bubble.fill" : "captions.bubble.fill")
+                        .font(.title3)
+                        .foregroundStyle(viewModel.isCaptionsEnabled ? .black : .white)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(
+                    viewModel.isCaptionsEnabled ? .regular.tint(.white).interactive() : .regular.interactive(),
+                    in: .circle)
+                .help(viewModel.isCaptionsEnabled ? "Hide Captions" : "Show Captions")
 
-            // End call
-            Button {
-                // Disconnect — the .disconnected case in `body` calls
-                // onDismiss() immediately so the window closes.
-                Task { await viewModel.disconnect() }
-            } label: {
-                Image(systemName: "phone.down.fill")
-                    .font(.title3)
-                    .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(Color.red, in: Circle())
+                // End call
+                Button {
+                    // Disconnect — the .disconnected case in `body` calls
+                    // onDismiss() immediately so the window closes.
+                    Task { await viewModel.disconnect() }
+                } label: {
+                    Image(systemName: "phone.down.fill")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.tint(.red).interactive(), in: .circle)
+                .help("End Call")
             }
-            .buttonStyle(.plain)
-            .help("End Call")
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
-        .background(.ultraThinMaterial, in: Capsule())
     }
 
     /// A split control: the camera on/off toggle on the left and a disclosure
@@ -549,10 +549,7 @@ struct CallView: View {
             .fixedSize()
             .help("Camera Source")
         }
-        .background(
-            viewModel.isLocalCameraEnabled ? Color.white.opacity(0.15) : Color.red.opacity(0.8),
-            in: Capsule()
-        )
+        .glassEffect(Self.controlGlass(isActive: viewModel.isLocalCameraEnabled), in: .capsule)
     }
 
     /// Bridges the picker's selected id to `selectCamera`.
@@ -617,10 +614,7 @@ struct CallView: View {
             .fixedSize()
             .help("Microphone Source")
         }
-        .background(
-            viewModel.isLocalMicrophoneEnabled ? Color.white.opacity(0.15) : Color.red.opacity(0.8),
-            in: Capsule()
-        )
+        .glassEffect(Self.controlGlass(isActive: viewModel.isLocalMicrophoneEnabled), in: .capsule)
     }
 
     private var audioInputSelectionBinding: Binding<String?> {
@@ -642,13 +636,15 @@ struct CallView: View {
                 .font(.title3)
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
-                .background(
-                    isActive ? Color.white.opacity(0.15) : Color.red.opacity(0.8),
-                    in: Circle()
-                )
         }
         .buttonStyle(.plain)
+        .glassEffect(Self.controlGlass(isActive: isActive), in: .circle)
         .help(help)
+    }
+
+    /// Clear glass while a mic or camera is on, red-tinted while it's off.
+    private static func controlGlass(isActive: Bool) -> Glass {
+        isActive ? .regular.interactive() : .regular.tint(.red).interactive()
     }
 
     // MARK: - Participant Placeholder
