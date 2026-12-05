@@ -424,7 +424,7 @@ struct CallView: View {
                     Button {
                         pinnedFeedID = nil
                     } label: {
-                        ParticipantTile(viewModel: viewModel, participant: main)
+                        ParticipantTile(viewModel: viewModel, participant: main, showsCaptions: false)
                     }
                     .buttonStyle(.plain)
                     .help(Text("Unpin", comment: "Call window: tooltip on the pinned feed in the main area"))
@@ -432,10 +432,36 @@ struct CallView: View {
                     .accessibilityHint(Text(
                         "Unpins this from the main area", comment: "Call window: VoiceOver hint on the pinned feed"))
                 } else {
-                    ParticipantTile(viewModel: viewModel, participant: main)
+                    ParticipantTile(viewModel: viewModel, participant: main, showsCaptions: false)
                 }
             }
+            .overlay(alignment: .bottom) {
+                stageCaptions
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 44)
+                    .allowsHitTesting(false)
+            }
             .id(main.id)
+        }
+    }
+
+    /// Everyone's captions over the main area, named: the main feed may be
+    /// a shared screen while the people speaking are in the strip.
+    private var stageCaptions: some View {
+        VStack(spacing: 6) {
+            ForEach(viewModel.participants.filter { $0.feed == .camera }) { speaker in
+                if let raw = viewModel.captions[speaker.identity]?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !raw.isEmpty {
+                    VStack(spacing: 2) {
+                        Text(ParticipantTile.personName(for: speaker))
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .shadow(color: .black, radius: 2)
+                        captionStrip(wrapForCaptions(raw))
+                    }
+                }
+            }
         }
     }
 
@@ -939,6 +965,9 @@ private struct ParticipantTile: View {
     let participant: CallParticipant
     /// A small tile in the strip beside the main area: no captions.
     var isCompact = false
+    /// Whether the tile shows its participant's captions; the main area
+    /// shows everyone's instead.
+    var showsCaptions = true
 
     private static let cornerRadius: CGFloat = 14
     /// Aspect used for camera-off tiles or before the first frame arrives.
@@ -984,7 +1013,7 @@ private struct ParticipantTile: View {
             // this participant has recent transcribed text. Sits above the
             // name pill, centered horizontally. Uses the same shared
             // CC-styled helper as the 1:1 layout.
-            if !isCompact,
+            if showsCaptions, !isCompact,
                let raw = viewModel.captions[participant.id]?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty {
@@ -1159,6 +1188,7 @@ private struct ParticipantTile: View {
         isCameraEnabled: false, isMicrophoneEnabled: false, isSpeaking: false)
     vm.participants = [alice, alice.screenFeed(), bob]
     vm.isLocalScreenShareEnabled = true
+    vm.captions = [alice.identity: "So this is the slide I wanted everyone to see"]
     return CallView(viewModel: vm, onDismiss: {})
         .frame(width: 720, height: 540)
 }
