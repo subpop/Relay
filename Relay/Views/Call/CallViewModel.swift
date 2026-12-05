@@ -999,7 +999,8 @@ final class CallViewModel: CallViewModelProtocol {
             // didSubscribeTrack delegate callback.
             for participant in allRemoteParticipants {
                 guard let identity = participant.identity?.stringValue else { continue }
-                for publication in participant.audioTracks {
+                // Captions transcribe speech, not a shared screen's audio.
+                for publication in participant.audioTracks where publication.source == .microphone {
                     guard let track = publication.track as? RemoteAudioTrack else { continue }
                     await attachCaptionTranscriber(to: track, identity: identity, trackSid: publication.sid)
                 }
@@ -1197,9 +1198,7 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     func videoAspectRatio(for participantID: String) -> CGFloat? {
-        let participant = self.participant(for: participantID)
-
-        guard let publication = participant?.videoTracks.first,
+        guard let publication = videoPublication(for: participantID),
             !publication.isMuted,
             let track = publication.track as? VideoTrack else {
             return nil
@@ -1212,10 +1211,10 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     func makeVideoView(for participantID: String) -> AnyView? {
-        let isLocal = room.localParticipant.identity?.stringValue == participantID
-        let participant = self.participant(for: participantID)
+        let (identity, feed) = CallParticipant.parse(participantID)
+        let isLocal = room.localParticipant.identity?.stringValue == identity
 
-        guard let publication = participant?.videoTracks.first,
+        guard let publication = videoPublication(for: participantID),
             !publication.isMuted,
             let track = publication.track as? VideoTrack
         else {
@@ -1236,10 +1235,12 @@ final class CallViewModel: CallViewModelProtocol {
             return cached.view
         }
 
+        // Our camera is mirrored like a mirror; a shared screen never is.
+        // Screens fit rather than fill, so shared text isn't cropped.
         let view = AnyView(
             SwiftUIVideoView(track,
-                layoutMode: .fill,
-                mirrorMode: isLocal ? .mirror : .off)
+                layoutMode: feed == .screen ? .fit : .fill,
+                mirrorMode: isLocal && feed == .camera ? .mirror : .off)
         )
         videoViewCache[participantID] = (trackObjectID: trackID, view: view)
         return view
@@ -1253,12 +1254,23 @@ final class CallViewModel: CallViewModelProtocol {
             + subscriptionRooms.values.flatMap { $0.remoteParticipants.values }
     }
 
-    /// The participant with `id`: ourselves, else the instance publishing
-    /// media when a member appears on several SFUs.
-    private func participant(for id: String) -> Participant? {
-        if room.localParticipant.identity?.stringValue == id { return room.localParticipant }
-        let matches = allRemoteParticipants.filter { $0.identity?.stringValue == id }
+    /// The participant with `identity`: ourselves, else the instance
+    /// publishing media when a member appears on several SFUs.
+    private func participant(identity: String) -> Participant? {
+        if room.localParticipant.identity?.stringValue == identity { return room.localParticipant }
+        let matches = allRemoteParticipants.filter { $0.identity?.stringValue == identity }
         return matches.first { !$0.trackPublications.isEmpty } ?? matches.first
+    }
+
+    /// The video publication the feed `feedID` shows: the participant's
+    /// screen share, or their camera.
+    private func videoPublication(for feedID: String) -> TrackPublication? {
+        let (identity, feed) = CallParticipant.parse(feedID)
+        let videoTracks = participant(identity: identity)?.videoTracks ?? []
+        return switch feed {
+        case .screen: videoTracks.first { $0.source == .screenShareVideo }
+        case .camera: videoTracks.first { $0.source != .screenShareVideo }
+        }
     }
 
     /// Re-syncs the ``participants`` array from the room's remote participants.
@@ -1276,10 +1288,10 @@ final class CallViewModel: CallViewModelProtocol {
             if let existing = byIdentity[id], !existing.trackPublications.isEmpty { continue }
             byIdentity[id] = participant
         }
-        let newParticipants = byIdentity.keys.sorted().compactMap { id -> CallParticipant? in
-            guard let participant = byIdentity[id] else { return nil }
+        let newParticipants = byIdentity.keys.sorted().flatMap { id -> [CallParticipant] in
+            guard let participant = byIdentity[id] else { return [] }
             let member = snapshot?.member(forParticipantIdentity: id)
-            return CallParticipant(
+            let camera = CallParticipant(
                 id: id,
                 displayName: member.flatMap { displayName($0.sender) ?? $0.sender.value }
                     ?? participant.name,
@@ -1294,6 +1306,8 @@ final class CallViewModel: CallViewModelProtocol {
                     .flatMap(CallApplication.init)?
                     .supports(CallApplication.Capability.exposesE2EE) == true
             )
+            // A shared screen is a feed of its own, after the camera.
+            return participant.isScreenShareEnabled() ? [camera, camera.screenFeed()] : [camera]
         }
 
         // Prune video view cache for participants who have left.
@@ -1483,7 +1497,7 @@ final class CallViewModel: CallViewModelProtocol {
                     "Subscribed to remote \(kind, privacy: .public) track identity=\(identityStr, privacy: .private(mask: .hash)) trackSid=\(sid, privacy: .private(mask: .hash)) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                 )
                 viewModel.syncParticipants(trackChanged: true)
-                if viewModel.isCaptionsEnabled,
+                if viewModel.isCaptionsEnabled, publication.source == .microphone,
                    let identity = participant.identity?.stringValue,
                    let track = publication.track as? RemoteAudioTrack {
                     await viewModel.attachCaptionTranscriber(to: track, identity: identity, trackSid: sid)
