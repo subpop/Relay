@@ -116,7 +116,7 @@ struct RelayApp: App {
         .commandsRemoved()
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 360, height: 540)
+        .defaultSize(width: 440, height: 600)
         .defaultPosition(.topTrailing)
         .defaultLaunchBehavior(.suppressed)
     }

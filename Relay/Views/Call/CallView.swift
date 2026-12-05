@@ -256,7 +256,9 @@ struct CallView: View {
                     comment: "VoiceOver announcement in a call")).post()
             }
         }
-        .frame(minWidth: 320, minHeight: 480)
+        // Wide enough for the control bar at its widest (microphone and
+        // camera with source menus, three buttons) with a margin each side.
+        .frame(minWidth: 420, minHeight: 480)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
@@ -1264,13 +1266,13 @@ private struct ParticipantTile: View {
 
 #Preview("Preparing") {
     CallView(viewModel: PreviewCallViewModel(), onDismiss: {})
-        .frame(width: 360, height: 540)
+        .frame(width: 420, height: 540)
 }
 
 #Preview("Connected") {
     let vm = PreviewCallViewModel()
     return CallView(viewModel: vm, onDismiss: {})
-        .frame(width: 360, height: 540)
+        .frame(width: 420, height: 540)
         .task {
             try? await vm.connect()
         }
@@ -1287,7 +1289,7 @@ private struct ParticipantTile: View {
     ]
     vm.connectionNotice = .reconnecting
     return CallView(viewModel: vm, onDismiss: {})
-        .frame(width: 360, height: 540)
+        .frame(width: 420, height: 540)
 }
 
 #Preview("Screen share") {
