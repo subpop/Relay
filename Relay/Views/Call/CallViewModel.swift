@@ -940,7 +940,7 @@ final class CallViewModel: CallViewModelProtocol {
     /// viewer can't decode the chosen codec.
     private static func videoPublishOptions(isScreenShare: Bool, codec: VideoCodec? = nil) -> VideoPublishOptions {
         let codec = codec
-            ?? VideoCodec.from(name: CallVideoFormat.current.codecName(isScreenShare: isScreenShare))
+            ?? VideoCodec.from(name: CallVideoFormat.current.codecName)
             ?? .vp8
         // Hardware-encoded cameras send up to 4K, so their lower simulcast
         // layers are 360p and 720p rather than LiveKit's 180p and 360p:

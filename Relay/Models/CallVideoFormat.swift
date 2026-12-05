@@ -14,13 +14,11 @@
 
 import Foundation
 
-/// The video codec Relay sends call video in (Settings › Behavior ›
-/// Calling). MatrixRTC leaves codecs to the clients, and the call server
-/// forwards video as sent, so viewers must be able to decode it.
+/// The video codec Relay sends the camera and screen shares in (Settings ›
+/// Behavior › Calling). MatrixRTC leaves codecs to the clients, and the
+/// call server forwards video as sent, so viewers must be able to decode it.
 enum CallVideoFormat: String, CaseIterable, Identifiable {
-    /// VP8 for the camera, which every client plays; H.264 for screen
-    /// shares, which the Mac encodes in hardware.
-    case automatic
+    /// Played by every client and encoded by the Mac in hardware.
     case h264
     case hevc
     case vp8
@@ -30,14 +28,13 @@ enum CallVideoFormat: String, CaseIterable, Identifiable {
 
     var id: Self { self }
 
-    /// The format chosen in Settings, or ``automatic``.
+    /// The format chosen in Settings, or ``h264``.
     nonisolated static var current: CallVideoFormat {
-        UserDefaults.standard.string(forKey: defaultsKey).flatMap(Self.init) ?? .automatic
+        UserDefaults.standard.string(forKey: defaultsKey).flatMap(Self.init) ?? .h264
     }
 
     var label: String {
         switch self {
-        case .automatic: String(localized: "Automatic", comment: "Call video format setting")
         case .h264: String(localized: "H.264", comment: "Call video format setting: the H.264 codec")
         case .hevc: String(localized: "HEVC (H.265)", comment: "Call video format setting: the HEVC codec")
         case .vp8: String(localized: "VP8", comment: "Call video format setting: the VP8 codec")
@@ -49,13 +46,12 @@ enum CallVideoFormat: String, CaseIterable, Identifiable {
     /// it encodes in software. LiveKit scales down from there for viewers
     /// and networks that need less.
     var maxCameraHeight: Int {
-        codecName(isScreenShare: false) == "vp8" ? 720 : 2160
+        self == .vp8 ? 720 : 2160
     }
 
-    /// The LiveKit codec name to send a camera or a screen share in.
-    func codecName(isScreenShare: Bool) -> String {
+    /// The LiveKit codec name to send video in.
+    var codecName: String {
         switch self {
-        case .automatic: isScreenShare ? "h264" : "vp8"
         case .h264: "h264"
         case .hevc: "h265"
         case .vp8: "vp8"

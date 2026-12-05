@@ -32,7 +32,7 @@ struct SettingsBehaviorTab: View {
     @AppStorage("analytics.giphy.optIn") private var giphyAnalyticsOptIn = false
     @AppStorage(RelayClient.shareFocusStatusKey) private var shareFocusStatus = false
     @AppStorage(CallJoinChoice.preferredIntentKey) private var preferredCallIntent = CallApplication.Intent.video
-    @AppStorage(CallVideoFormat.defaultsKey) private var callVideoFormat = CallVideoFormat.automatic
+    @AppStorage(CallVideoFormat.defaultsKey) private var callVideoFormat = CallVideoFormat.h264
     @Environment(RelayClient.self) private var client
 
     var body: some View {
@@ -148,7 +148,7 @@ struct SettingsBehaviorTab: View {
                     }
                 } label: {
                     Text("Video Format")
-                    Text("Automatic sends your camera as VP8, which every app can play, and screen shares as H.264, which your Mac encodes in hardware. H.264 and HEVC use less power and send your camera at up to its full resolution; people whose apps can't play them get VP8 when the call server supports it.")
+                    Text("For your camera and screen shares. H.264 and HEVC use your Mac's hardware and send your camera at up to its full resolution; VP8 is sent at 720p. People whose apps can't play your choice get VP8 when the call server supports it.")
                 }
             } header: {
                 Text("Calling")
