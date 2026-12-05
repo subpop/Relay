@@ -19,6 +19,7 @@ import MatrixKit
 import MatrixRTC
 import OSLog
 import SwiftUI
+import Synchronization
 
 /// A concrete ``CallViewModelProtocol`` implementation backed by the LiveKit Swift SDK.
 ///
@@ -769,7 +770,10 @@ final class CallViewModel: CallViewModelProtocol {
             defaultAudioPublishOptions: AudioPublishOptions(dtx: true, red: false),
             adaptiveStream: true,
             dynacast: true,
-            encryptionOptions: keyProvider.map { EncryptionOptions(keyProvider: $0, encryptionType: .gcm) })
+            encryptionOptions: keyProvider.map { EncryptionOptions(keyProvider: $0, encryptionType: .gcm) },
+            // Video statistics, logged by the delegate, explain what each
+            // side actually sends and receives.
+            reportRemoteTrackStatistics: true)
     }
 
     private func tearDown() async {
@@ -1478,6 +1482,37 @@ final class CallViewModel: CallViewModelProtocol {
         func track(_ track: VideoTrack, didUpdateDimensions dimensions: Dimensions?) {
             Task { @MainActor [weak viewModel] in
                 viewModel?.videoTrackRevision += 1
+            }
+        }
+
+        /// When each video track's statistics were last logged.
+        private let statisticsLoggedAt = Mutex<[ObjectIdentifier: ContinuousClock.Instant]>([:])
+
+        /// Logs what each video track sends or receives every ten seconds:
+        /// resolution, frame rate, codec and coder, and for sending, the
+        /// target bitrate and what limits quality (CPU or bandwidth).
+        func track(
+            _ track: Track, didUpdateStatistics statistics: TrackStatistics,
+            simulcastStatistics: [VideoCodec: TrackStatistics]
+        ) {
+            guard track.kind == .video else { return }
+            let isDue = statisticsLoggedAt.withLock { loggedAt in
+                let now = ContinuousClock.now
+                guard loggedAt[ObjectIdentifier(track)].map({ $0.duration(to: now) >= .seconds(10) }) ?? true
+                else { return false }
+                loggedAt[ObjectIdentifier(track)] = now
+                return true
+            }
+            guard isDue else { return }
+            let codec = statistics.codec.first?.mimeType ?? "?"
+            let source = String(describing: track.source)
+            for stream in statistics.outboundRtpStream {
+                RelayLog.calls.info(
+                    "Sending \(source, privacy: .public) layer=\(stream.rid ?? "-", privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps target=\(Int((stream.targetBitrate ?? 0) / 1000)) kbps limit=\(stream.qualityLimitationReason?.rawValue ?? "?", privacy: .public) codec=\(codec, privacy: .public) encoder=\(stream.encoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientEncoder.map(String.init) ?? "?", privacy: .public)")
+            }
+            for stream in statistics.inboundRtpStream {
+                RelayLog.calls.info(
+                    "Receiving \(source, privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps dropped=\(stream.framesDropped ?? 0) freezes=\(stream.freezeCount ?? 0) codec=\(codec, privacy: .public) decoder=\(stream.decoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientDecoder.map(String.init) ?? "?", privacy: .public)")
             }
         }
 
