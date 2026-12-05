@@ -1520,6 +1520,18 @@ final class CallViewModel: CallViewModelProtocol {
 
         /// When each video track's statistics were last logged.
         private let statisticsLoggedAt = Mutex<[ObjectIdentifier: ContinuousClock.Instant]>([:])
+        /// Each RTP stream's byte count and timestamp (µs) when last
+        /// logged, to measure the bitrate it actually carried.
+        private let streamBytes = Mutex<[String: (bytes: UInt64, timestamp: Double)]>([:])
+
+        /// Kilobits per second `stream` carried since it was last logged.
+        private func measuredKbps(_ id: String, bytes: UInt64?, timestamp: Double) -> Int? {
+            guard let bytes else { return nil }
+            let previous = streamBytes.withLock { $0.updateValue((bytes, timestamp), forKey: id) }
+            guard let previous, timestamp > previous.timestamp, bytes >= previous.bytes else { return nil }
+            // Bits per microsecond are megabits per second.
+            return Int(Double(bytes - previous.bytes) * 8 * 1000 / (timestamp - previous.timestamp))
+        }
 
         /// Logs what each video track sends or receives every ten seconds:
         /// resolution, frame rate, codec and coder, and for sending, the
@@ -1540,12 +1552,14 @@ final class CallViewModel: CallViewModelProtocol {
             let codec = statistics.codec.first?.mimeType ?? "?"
             let source = String(describing: track.source)
             for stream in statistics.outboundRtpStream {
+                let sent = measuredKbps(stream.id, bytes: stream.bytesSent, timestamp: stream.timestamp)
                 RelayLog.calls.info(
-                    "Sending \(source, privacy: .public) layer=\(stream.rid ?? "-", privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps target=\(Int((stream.targetBitrate ?? 0) / 1000)) kbps limit=\(stream.qualityLimitationReason?.rawValue ?? "?", privacy: .public) codec=\(codec, privacy: .public) encoder=\(stream.encoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientEncoder.map(String.init) ?? "?", privacy: .public)")
+                    "Sending \(source, privacy: .public) layer=\(stream.rid ?? "-", privacy: .public) active=\(stream.active.map(String.init) ?? "?", privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps target=\(Int((stream.targetBitrate ?? 0) / 1000)) kbps sent=\(sent.map(String.init) ?? "?", privacy: .public) kbps limit=\(stream.qualityLimitationReason?.rawValue ?? "?", privacy: .public) codec=\(codec, privacy: .public) encoder=\(stream.encoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientEncoder.map(String.init) ?? "?", privacy: .public)")
             }
             for stream in statistics.inboundRtpStream {
+                let received = measuredKbps(stream.id, bytes: stream.bytesReceived, timestamp: stream.timestamp)
                 RelayLog.calls.info(
-                    "Receiving \(source, privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps dropped=\(stream.framesDropped ?? 0) freezes=\(stream.freezeCount ?? 0) codec=\(codec, privacy: .public) decoder=\(stream.decoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientDecoder.map(String.init) ?? "?", privacy: .public)")
+                    "Receiving \(source, privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps received=\(received.map(String.init) ?? "?", privacy: .public) kbps dropped=\(stream.framesDropped ?? 0) freezes=\(stream.freezeCount ?? 0) codec=\(codec, privacy: .public) decoder=\(stream.decoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientDecoder.map(String.init) ?? "?", privacy: .public)")
             }
         }
 
