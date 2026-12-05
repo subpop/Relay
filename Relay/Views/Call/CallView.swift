@@ -635,6 +635,7 @@ struct CallView: View {
                         .font(.title3)
                         .foregroundStyle(viewModel.isLocalScreenShareEnabled ? .black : .white)
                         .frame(width: 44, height: 44)
+                        .contentShape(.circle)
                 }
                 .buttonStyle(.plain)
                 .glassEffect(
@@ -657,6 +658,7 @@ struct CallView: View {
                         .font(.title3)
                         .foregroundStyle(viewModel.isCaptionsEnabled ? .black : .white)
                         .frame(width: 44, height: 44)
+                        .contentShape(.circle)
                 }
                 .buttonStyle(.plain)
                 .glassEffect(
@@ -674,6 +676,7 @@ struct CallView: View {
                         .font(.title3)
                         .foregroundStyle(.white)
                         .frame(width: 48, height: 48)
+                        .contentShape(.circle)
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.tint(.red).interactive(), in: .circle)
@@ -813,6 +816,7 @@ struct CallView: View {
                 .font(.title3)
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
+                .contentShape(.circle)
         }
         .buttonStyle(.plain)
         .glassEffect(Self.controlGlass(isActive: isActive), in: .circle)
