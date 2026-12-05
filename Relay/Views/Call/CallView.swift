@@ -165,6 +165,7 @@ struct CallView: View {
     @AppStorage(SelfViewCorner.defaultsKey) private var selfViewCorner = SelfViewCorner.bottomTrailing
     /// How far the self view is being dragged.
     @GestureState private var selfViewDrag: CGSize = .zero
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The connected view's size, to find the corner a drag ends nearest.
     @State private var callAreaSize: CGSize = .zero
     /// Strip feeds scrolled out of view: they show no video, so LiveKit
@@ -219,8 +220,7 @@ struct CallView: View {
                 )
             }
 
-            // Connection banner. No animation: animated overlays here
-            // previously tripped AppKit's constraint-update fault.
+            // Connection banner.
             if let notice = viewModel.connectionNotice {
                 // Sit below the 1:1 participant name capsule by reserving
                 // its space.
@@ -234,9 +234,11 @@ struct CallView: View {
                         .padding(.top, belowNameBar ? 0 : nil)
                     Spacer()
                 }
+                .transition(.opacity)
                 .allowsHitTesting(false)
             }
         }
+        .animation(motion, value: viewModel.connectionNotice)
         .onChange(of: viewModel.connectionNotice) { _, notice in
             if let notice {
                 AccessibilityNotification.Announcement(notice.message).post()
@@ -329,12 +331,16 @@ struct CallView: View {
                         sharingChip
                     }
                 }
+                .animation(motion, value: viewModel.isLocalScreenShareEnabled)
                 .offset(selfViewDrag)
                 .gesture(
                     DragGesture(coordinateSpace: .named(Self.callAreaSpace))
                         .updating($selfViewDrag) { value, drag, _ in
                             drag = value.translation
                         }
+                        // The snap is instant: the video inside is an AppKit
+                        // view that never animates, so an animated snap left
+                        // the self view's backing trailing behind its video.
                         .onEnded { value in
                             selfViewCorner = .nearest(to: value.predictedEndLocation, in: callAreaSize)
                         }
@@ -342,7 +348,7 @@ struct CallView: View {
                 .contextMenu {
                     ForEach(SelfViewCorner.allCases) { option in
                         Button(option.moveTitle) { selfViewCorner = option }
-                            .disabled(option == corner)
+                        .disabled(option == corner)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner.alignment)
@@ -360,29 +366,22 @@ struct CallView: View {
             }
             .padding(.bottom, 16)
         }
-        // Disable ALL implicit animations within the connected view subtree.
-        //
-        // Removing the `.animation(...)` modifier on `controlBar` was not
-        // enough to stop the "more Update Constraints in Window passes than
-        // there are views" crash — SwiftUI still wraps structural changes
-        // (`if let firstRemote = ...`, `if let localID = ...`,
-        // `if viewModel.isLocalCameraEnabled`, `if first.isSpeaking`) in
-        // implicit transition animations during the connect sequence. Each
-        // of those animations runs through `NSAnimationContext.runAnimationGroup`
-        // inside `NSHostingView.layout`, writing back into the SwiftUI graph
-        // and queueing another constraint pass on the same frame — eventually
-        // exceeding the view-count budget and tripping the AppKit fault.
-        //
-        // `.transaction { $0.animation = nil }` strips the animation off
-        // every transaction propagated through this subtree, so structural
-        // changes happen instantly with no animator running during layout.
-        .transaction { $0.animation = nil }
+        // Layout changes from the call itself (people joining or leaving, a
+        // share taking the main area) animate. The video views never do:
+        // see ``VideoRendererView``.
+        .animation(motion, value: viewModel.participants.map(\.id))
+        .animation(motion, value: pinnedFeedID)
         .coordinateSpace(.named(Self.callAreaSpace))
         .onGeometryChange(for: CGSize.self) { $0.size } action: { callAreaSize = $0 }
     }
 
     /// The connected view's coordinate space, for self-view drags.
     private static let callAreaSpace = "callArea"
+
+    /// The call window's layout animation, or none with Reduce Motion.
+    private var motion: Animation? {
+        reduceMotion ? nil : .smooth(duration: 0.3)
+    }
 
     // MARK: - Primary Video
 
@@ -489,7 +488,7 @@ struct CallView: View {
             Group {
                 if pinnedFeedID == main.id {
                     Button {
-                        pinnedFeedID = nil
+                        withAnimation(motion) { pinnedFeedID = nil }
                     } label: {
                         ParticipantTile(viewModel: viewModel, participant: main, showsCaptions: false)
                     }
@@ -535,7 +534,7 @@ struct CallView: View {
     /// `tile` as a button that pins `feed` to the main area.
     private func pinButton(for feed: CallParticipant, @ViewBuilder tile: () -> some View) -> some View {
         Button {
-            pinnedFeedID = feed.id
+            withAnimation(motion) { pinnedFeedID = feed.id }
         } label: {
             tile()
         }
@@ -1029,11 +1028,18 @@ private struct VideoRendererView<Placeholder: View>: View {
         // Reading videoTrackRevision here registers observation *only* on
         // this subtree — it is not read in any enclosing view.
         let _ = viewModel.videoTrackRevision
-        if let videoView = viewModel.makeVideoView(for: participantID) {
-            videoView
-        } else {
-            placeholder()
+        Group {
+            if let videoView = viewModel.makeVideoView(for: participantID) {
+                videoView
+            } else {
+                placeholder()
+            }
         }
+        // AppKit video views lay out inside the hosting view's layout pass;
+        // animating their frames re-entered layout until AppKit raised "more
+        // Update Constraints in Window passes than there are views". They
+        // move and resize instantly while the views around them animate.
+        .transaction { $0.animation = nil }
     }
 }
 
@@ -1051,19 +1057,23 @@ private struct FittedVideoView<Placeholder: View>: View {
 
     var body: some View {
         let _ = viewModel.videoTrackRevision
-        if let aspect = viewModel.videoAspectRatio(for: participantID),
-           let videoView = viewModel.makeVideoView(for: participantID) {
-            // The clear base takes exactly the space offered, so a filled
-            // video overflows inside it and is clipped, rather than growing
-            // the layout the self view and controls sit in.
-            Color.clear
-                .overlay {
-                    videoView.aspectRatio(aspect, contentMode: fills ? .fill : .fit)
-                }
-                .clipped()
-        } else {
-            placeholder()
+        Group {
+            if let aspect = viewModel.videoAspectRatio(for: participantID),
+               let videoView = viewModel.makeVideoView(for: participantID) {
+                // The clear base takes exactly the space offered, so a filled
+                // video overflows inside it and is clipped, rather than growing
+                // the layout the self view and controls sit in.
+                Color.clear
+                    .overlay {
+                        videoView.aspectRatio(aspect, contentMode: fills ? .fill : .fit)
+                    }
+                    .clipped()
+            } else {
+                placeholder()
+            }
         }
+        // Instant, like ``VideoRendererView``.
+        .transaction { $0.animation = nil }
     }
 }
 
