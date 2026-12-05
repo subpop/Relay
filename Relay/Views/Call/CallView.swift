@@ -538,7 +538,19 @@ struct CallView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color(nsColor: .darkGray))
 
-            if viewModel.isLocalCameraEnabled {
+            if viewModel.isLocalScreenShareEnabled, viewModel.isPresenterOverlayOn {
+                // Presenter Overlay puts us into the shared screen, so that's
+                // what others see of us: show it rather than the camera.
+                let screenID = CallParticipant.screenID(for: id)
+                VideoRendererView(viewModel: viewModel, participantID: screenID) {
+                    Image(systemName: "rectangle.on.rectangle")
+                        .font(.title2)
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+                .id(screenID)
+                .help(Text("What others see with Presenter Overlay", comment: "Call window: tooltip on the self view while Presenter Overlay is on"))
+                .accessibilityLabel(Text("Your shared screen with Presenter Overlay", comment: "Call window: VoiceOver label on the self view while Presenter Overlay is on"))
+            } else if viewModel.isLocalCameraEnabled {
                 VideoRendererView(viewModel: viewModel, participantID: id) {
                     Image(systemName: "person.fill")
                         .font(.title2)

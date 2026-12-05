@@ -34,10 +34,19 @@ import Synchronization
 /// the track ``start()`` returns.
 @MainActor
 final class ScreenShareController: NSObject {
-    /// Yields once if the share ends outside Relay (Stop Sharing in the
-    /// menu bar, or capture failing), then finishes.
-    let stopped: AsyncStream<Void>
-    private let stoppedContinuation: AsyncStream<Void>.Continuation
+    enum Event: Sendable, Equatable {
+        /// The share ended outside Relay: Stop Sharing in the menu bar, or
+        /// capture failing.
+        case stopped
+        /// Presenter Overlay turned on or off. While on, the shared frames
+        /// include the presenter's camera. macOS doesn't say whether it's
+        /// the small or large overlay.
+        case presenterOverlay(isOn: Bool)
+    }
+
+    /// Changes the owner acts on, until the share stops.
+    let events: AsyncStream<Event>
+    private let eventContinuation: AsyncStream<Event>.Continuation
 
     private let sink = ScreenFrameSink()
     private var stream: SCStream?
@@ -52,7 +61,7 @@ final class ScreenShareController: NSObject {
     nonisolated static let maxLongEdge: CGFloat = 2560
 
     override init() {
-        (stopped, stoppedContinuation) = AsyncStream.makeStream()
+        (events, eventContinuation) = AsyncStream.makeStream()
         super.init()
     }
 
@@ -114,7 +123,7 @@ final class ScreenShareController: NSObject {
             try? await stream.stopCapture()
         }
         deactivatePicker()
-        stoppedContinuation.finish()
+        eventContinuation.finish()
     }
 
     /// The pixel size to capture `contentRect` (points) at: native pixels,
@@ -230,7 +239,7 @@ final class ScreenShareController: NSObject {
         guard stream != nil else { return }
         RelayLog.calls.info("Screen capture stopped: \(error.localizedDescription, privacy: .public)")
         stream = nil
-        stoppedContinuation.yield()
+        eventContinuation.yield(.stopped)
         Task { await stop() }
     }
 }
@@ -263,6 +272,14 @@ extension ScreenShareController: SCContentSharingPickerObserver {
 extension ScreenShareController: SCStreamDelegate {
     nonisolated func stream(_ stream: SCStream, didStopWithError error: any Error) {
         Task { @MainActor in self.captureStopped(error) }
+    }
+
+    nonisolated func outputVideoEffectDidStart(for stream: SCStream) {
+        Task { @MainActor in self.eventContinuation.yield(.presenterOverlay(isOn: true)) }
+    }
+
+    nonisolated func outputVideoEffectDidStop(for stream: SCStream) {
+        Task { @MainActor in self.eventContinuation.yield(.presenterOverlay(isOn: false)) }
     }
 }
 

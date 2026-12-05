@@ -27,6 +27,7 @@ final class PreviewCallViewModel: CallViewModelProtocol {
     var isLocalCameraEnabled: Bool = false
     var isLocalMicrophoneEnabled: Bool = false
     var isLocalScreenShareEnabled: Bool = false
+    var isPresenterOverlayOn: Bool = false
     var localParticipantID: String? = nil
     var videoTrackRevision: UInt = 0
     var connectionNotice: CallConnectionNotice? = nil

@@ -41,6 +41,7 @@ final class CallViewModel: CallViewModelProtocol {
     private(set) var isLocalCameraEnabled: Bool = false
     private(set) var isLocalMicrophoneEnabled: Bool = false
     private(set) var isLocalScreenShareEnabled: Bool = false
+    private(set) var isPresenterOverlayOn: Bool = false
     private(set) var localParticipantID: String?
     /// Human-readable label for the current step inside `.connecting`.
     /// Updated as the connect path moves through LiveKit attach, key
@@ -88,9 +89,9 @@ final class CallViewModel: CallViewModelProtocol {
     private var screenShare: ScreenShareController?
     @ObservationIgnored
     private var screenSharePublication: LocalTrackPublication?
-    /// Ends the share when it's stopped from the menu bar.
+    /// Follows the share's menu-bar stop and Presenter Overlay.
     @ObservationIgnored
-    private var screenShareStopTask: Task<Void, Never>?
+    private var screenShareEventsTask: Task<Void, Never>?
 
     // MARK: - Camera selection
 
@@ -929,9 +930,15 @@ final class CallViewModel: CallViewModelProtocol {
         isLocalScreenShareEnabled = true
         videoTrackRevision += 1
         RelayLog.calls.info("Started screen share room=\(self.roomID, privacy: .private(mask: .hash))")
-        screenShareStopTask = Task { [weak self] in
-            for await _ in controller.stopped {
-                await self?.stopScreenShare()
+        screenShareEventsTask = Task { [weak self] in
+            for await event in controller.events {
+                switch event {
+                case .stopped:
+                    await self?.stopScreenShare()
+                case .presenterOverlay(let isOn):
+                    self?.isPresenterOverlayOn = isOn
+                    RelayLog.calls.info("Presenter Overlay \(isOn ? "on" : "off", privacy: .public)")
+                }
             }
         }
     }
@@ -987,8 +994,9 @@ final class CallViewModel: CallViewModelProtocol {
     private func stopScreenShare() async {
         guard let controller = screenShare else { return }
         screenShare = nil
-        screenShareStopTask?.cancel()
-        screenShareStopTask = nil
+        screenShareEventsTask?.cancel()
+        screenShareEventsTask = nil
+        isPresenterOverlayOn = false
         await controller.stop()
         if let publication = screenSharePublication {
             screenSharePublication = nil

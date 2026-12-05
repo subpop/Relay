@@ -236,6 +236,10 @@ protocol CallViewModelProtocol: AnyObject, Observable {
     /// Whether the local user is sharing their screen.
     var isLocalScreenShareEnabled: Bool { get }
 
+    /// Whether Presenter Overlay is on, putting the local user's camera
+    /// into their shared screen.
+    var isPresenterOverlayOn: Bool { get }
+
     /// Stops sharing, or starts: presents the system picker and shares the
     /// chosen display, window or app once the user picks one. Sharing can
     /// also end from the macOS menu bar, which ``isLocalScreenShareEnabled``
