@@ -26,6 +26,7 @@ final class PreviewCallViewModel: CallViewModelProtocol {
     var participants: [CallParticipant] = []
     var isLocalCameraEnabled: Bool = false
     var isLocalMicrophoneEnabled: Bool = false
+    var isLocalScreenShareEnabled: Bool = false
     var localParticipantID: String? = nil
     var videoTrackRevision: UInt = 0
     var connectionNotice: CallConnectionNotice? = nil
@@ -78,6 +79,7 @@ final class PreviewCallViewModel: CallViewModelProtocol {
         state = .disconnected
         participants = []
         isLocalCameraEnabled = false
+        isLocalScreenShareEnabled = false
         isLocalMicrophoneEnabled = false
         localParticipantID = nil
     }
@@ -88,6 +90,10 @@ final class PreviewCallViewModel: CallViewModelProtocol {
 
     func toggleMicrophone() async throws {
         isLocalMicrophoneEnabled.toggle()
+    }
+
+    func toggleScreenShare() async throws {
+        isLocalScreenShareEnabled.toggle()
     }
 
     func refreshCameras() async {}

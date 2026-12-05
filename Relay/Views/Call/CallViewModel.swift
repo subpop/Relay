@@ -39,6 +39,7 @@ final class CallViewModel: CallViewModelProtocol {
     private(set) var participants: [CallParticipant] = []
     private(set) var isLocalCameraEnabled: Bool = false
     private(set) var isLocalMicrophoneEnabled: Bool = false
+    private(set) var isLocalScreenShareEnabled: Bool = false
     private(set) var localParticipantID: String?
     /// Human-readable label for the current step inside `.connecting`.
     /// Updated as the connect path moves through LiveKit attach, key
@@ -78,6 +79,17 @@ final class CallViewModel: CallViewModelProtocol {
     /// "more Update Constraints in Window passes than there are views".
     @ObservationIgnored
     private var videoViewCache: [String: (trackObjectID: ObjectIdentifier, view: AnyView)] = [:]
+
+    // MARK: - Screen sharing
+
+    /// Captures the shared screen, from the picker until the share stops.
+    @ObservationIgnored
+    private var screenShare: ScreenShareController?
+    @ObservationIgnored
+    private var screenSharePublication: LocalTrackPublication?
+    /// Ends the share when it's stopped from the menu bar.
+    @ObservationIgnored
+    private var screenShareStopTask: Task<Void, Never>?
 
     // MARK: - Camera selection
 
@@ -643,6 +655,11 @@ final class CallViewModel: CallViewModelProtocol {
             try await room.localParticipant.setCamera(
                 enabled: true, captureOptions: selectedCameraCaptureOptions())
         }
+        // Disconnecting unpublished the share; the capture kept running.
+        if let screenShare, isLocalScreenShareEnabled {
+            screenSharePublication = try await room.localParticipant.publish(
+                videoTrack: screenShare.makeTrack())
+        }
         syncParticipants(trackChanged: true)
         videoTrackRevision += 1
     }
@@ -747,6 +764,7 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     private func tearDown() async {
+        await stopScreenShare()
         eventsTask?.cancel()
         eventsTask = nil
         ownKey = nil
@@ -863,6 +881,57 @@ final class CallViewModel: CallViewModelProtocol {
             videoViewCache.removeValue(forKey: localID)
         }
         videoTrackRevision += 1
+    }
+
+    func toggleScreenShare() async throws {
+        if screenShare != nil {
+            await stopScreenShare()
+            return
+        }
+        guard state == .connected else { return }
+        let controller = ScreenShareController()
+        screenShare = controller
+        do {
+            let track = try await controller.start()
+            // Stopped, or the call ended, while the picker was up.
+            guard screenShare === controller else {
+                await controller.stop()
+                return
+            }
+            screenSharePublication = try await room.localParticipant.publish(videoTrack: track)
+        } catch {
+            if screenShare === controller { await stopScreenShare() }
+            if error is CancellationError { return }
+            RelayLog.calls.error(
+                "Screen share failed: \(error.localizedDescription, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
+            throw error
+        }
+        isLocalScreenShareEnabled = true
+        videoTrackRevision += 1
+        RelayLog.calls.info("Started screen share room=\(self.roomID, privacy: .private(mask: .hash))")
+        screenShareStopTask = Task { [weak self] in
+            for await _ in controller.stopped {
+                await self?.stopScreenShare()
+            }
+        }
+    }
+
+    /// Ends the share and unpublishes it. Safe when not sharing.
+    private func stopScreenShare() async {
+        guard let controller = screenShare else { return }
+        screenShare = nil
+        screenShareStopTask?.cancel()
+        screenShareStopTask = nil
+        await controller.stop()
+        if let publication = screenSharePublication {
+            screenSharePublication = nil
+            try? await room.localParticipant.unpublish(publication: publication)
+        }
+        if isLocalScreenShareEnabled {
+            isLocalScreenShareEnabled = false
+            videoTrackRevision += 1
+            RelayLog.calls.info("Stopped screen share room=\(self.roomID, privacy: .private(mask: .hash))")
+        }
     }
 
     func refreshCameras() async {

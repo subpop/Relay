@@ -233,6 +233,15 @@ protocol CallViewModelProtocol: AnyObject, Observable {
     /// Toggles the local microphone on or off.
     func toggleMicrophone() async throws
 
+    /// Whether the local user is sharing their screen.
+    var isLocalScreenShareEnabled: Bool { get }
+
+    /// Stops sharing, or starts: presents the system picker and shares the
+    /// chosen display, window or app once the user picks one. Sharing can
+    /// also end from the macOS menu bar, which ``isLocalScreenShareEnabled``
+    /// reflects.
+    func toggleScreenShare() async throws
+
     /// Returns a SwiftUI view that renders the video track of the given feed,
     /// or `nil` if the feed has no active video track or is not found.
     ///
