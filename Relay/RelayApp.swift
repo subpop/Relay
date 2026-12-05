@@ -67,6 +67,7 @@ struct RelayApp: App {
             SpaceRailCommands()
             InspectorCommands()
             TextSizeCommands()
+            CallVideoCommands(callManager: callManager)
             CommandGroup(before: .appTermination) {
                 Button("Clear Cache…") {
                     showClearCacheConfirmation = true
@@ -653,6 +654,25 @@ struct TextSizeCommands: Commands {
                 MessageTextScale.decrease()
             }
             .keyboardShortcut("-", modifiers: .command)
+        }
+    }
+}
+
+// MARK: - Call Video Commands
+
+/// Adds Fill Call Window to the View menu: whether a one-to-one call's
+/// video fills the call window, cropping its edges, or fits whole. The
+/// choice is remembered; pinching the video changes it too.
+struct CallVideoCommands: Commands {
+    let callManager: CallManager
+    @AppStorage(CallView.fillsVideoKey) private var fillsVideo = false
+
+    var body: some Commands {
+        CommandGroup(after: .toolbar) {
+            Divider()
+            Toggle(String(localized: "Fill Call Window", comment: "View menu: crop the call video to fill the call window"),
+                   isOn: $fillsVideo)
+                .disabled(!callManager.hasActiveCall)
         }
     }
 }

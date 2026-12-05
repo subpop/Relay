@@ -155,6 +155,12 @@ struct CallView: View {
     @State private var visibleConnectingPhase: String?
     /// The feed the user clicked to show in the main area.
     @State private var pinnedFeedID: String?
+    /// Whether the one-to-one video fills the window, cropping its edges,
+    /// rather than fitting whole. Set by pinching or View › Fill Call Window.
+    @AppStorage(CallView.fillsVideoKey) private var fillsVideo = false
+
+    /// The `UserDefaults` key for ``fillsVideo``.
+    nonisolated static let fillsVideoKey = "calling.fillsVideo"
     /// Strip feeds scrolled out of view: they show no video, so LiveKit
     /// pauses receiving it.
     @State private var hiddenStripFeedIDs: Set<String> = []
@@ -351,10 +357,27 @@ struct CallView: View {
     @ViewBuilder
     private var primaryVideo: some View {
         if let firstRemote = viewModel.participants.first {
-            FittedVideoView(viewModel: viewModel, participantID: firstRemote.id) {
+            FittedVideoView(viewModel: viewModel, participantID: firstRemote.id, fills: fillsVideo) {
                 participantPlaceholder(firstRemote)
             }
             .id(firstRemote.id)
+            // The video is an AppKit view; a clear layer above it takes the
+            // pinch. Pinching out fills the window, pinching in fits. The
+            // layer catches clicks too, so it also drags the window, as the
+            // window background does.
+            .overlay {
+                Color.clear
+                    .contentShape(.rect)
+                    .gesture(MagnifyGesture().onEnded { value in
+                        if value.magnification > 1.1 {
+                            fillsVideo = true
+                        } else if value.magnification < 0.9 {
+                            fillsVideo = false
+                        }
+                    })
+                    .simultaneousGesture(WindowDragGesture())
+                    .allowsWindowActivationEvents(true)
+            }
         } else {
             // No remote participants yet — waiting
             VStack(spacing: 12) {
@@ -982,15 +1005,16 @@ private struct VideoRendererView<Placeholder: View>: View {
     }
 }
 
-/// The one-to-one view's video, sized to the video's own shape and
-/// centred. Filling a window of another shape would crop the picture and
-/// enlarge what's left (a 16:9 camera in a tall window loses most of its
-/// width and is magnified more than twice); fitted, the whole picture shows
-/// at close to its own resolution. Isolates `videoTrackRevision` like
-/// ``VideoRendererView``.
+/// The one-to-one view's video: sized to the video's own shape and
+/// centred, or, when `fills`, covering the window. Filling a window of
+/// another shape crops the picture and enlarges what's left (a 16:9 camera
+/// in a tall window loses most of its width and is magnified more than
+/// twice); fitted, the whole picture shows at close to its own resolution.
+/// Isolates `videoTrackRevision` like ``VideoRendererView``.
 private struct FittedVideoView<Placeholder: View>: View {
     let viewModel: any CallViewModelProtocol
     let participantID: String
+    let fills: Bool
     @ViewBuilder let placeholder: () -> Placeholder
 
     var body: some View {
@@ -998,8 +1022,9 @@ private struct FittedVideoView<Placeholder: View>: View {
         if let aspect = viewModel.videoAspectRatio(for: participantID),
            let videoView = viewModel.makeVideoView(for: participantID) {
             videoView
-                .aspectRatio(aspect, contentMode: .fit)
+                .aspectRatio(aspect, contentMode: fills ? .fill : .fit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
         } else {
             placeholder()
         }
