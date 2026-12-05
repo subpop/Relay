@@ -57,7 +57,7 @@ struct RelayApp: App {
         .defaultSize(width: 880, height: 560)
         .commands {
             FileMenuCommands(appActions: appActions)
-            CallMenuCommands(appActions: appActions)
+            CallMenuCommands(appActions: appActions, callManager: callManager)
             EditLastMessageCommand(appActions: appActions)
             SearchCommand(appActions: appActions)
             QuickSwitchCommand(appActions: appActions)
@@ -481,6 +481,7 @@ struct FileMenuCommands: Commands {
 /// its explanation.
 struct CallMenuCommands: Commands {
     let appActions: AppActions
+    let callManager: CallManager
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
@@ -493,7 +494,20 @@ struct CallMenuCommands: Commands {
                 appActions.requestedCallIntent = .audio
             }
             .disabled(appActions.callCommandTitles == nil)
+            Button(isSharingScreen
+                ? String(localized: "Stop Sharing Screen", comment: "File menu: stop sharing the screen in a call")
+                : String(localized: "Share Screen…", comment: "File menu: share a screen, window or app in a call")
+            ) {
+                let call = callManager.activeCallViewModel
+                Task { try? await call?.toggleScreenShare() }
+            }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(callManager.activeCallViewModel?.state != .connected)
         }
+    }
+
+    private var isSharingScreen: Bool {
+        callManager.activeCallViewModel?.isLocalScreenShareEnabled == true
     }
 
     /// The published titles, or the "Start" titles while disabled.
