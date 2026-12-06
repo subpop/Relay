@@ -490,7 +490,9 @@ struct CallView: View {
                     Button {
                         withAnimation(motion) { pinnedFeedID = nil }
                     } label: {
-                        ParticipantTile(viewModel: viewModel, participant: main, showsCaptions: false)
+                        ParticipantTile(
+                            viewModel: viewModel, participant: main, showsCaptions: false,
+                            labelAlignment: selfViewCorner == .bottomLeading ? .bottomTrailing : .bottomLeading)
                     }
                     .buttonStyle(.plain)
                     .help(Text("Unpin", comment: "Call window: tooltip on the pinned feed in the main area"))
@@ -498,7 +500,9 @@ struct CallView: View {
                     .accessibilityHint(Text(
                         "Unpins this from the main area", comment: "Call window: VoiceOver hint on the pinned feed"))
                 } else {
-                    ParticipantTile(viewModel: viewModel, participant: main, showsCaptions: false)
+                    ParticipantTile(
+                        viewModel: viewModel, participant: main, showsCaptions: false,
+                        labelAlignment: selfViewCorner == .bottomLeading ? .bottomTrailing : .bottomLeading)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -1094,6 +1098,9 @@ private struct ParticipantTile: View {
     /// Whether the tile shows video. Without a video view, LiveKit stops
     /// receiving the feed.
     var showsVideo = true
+    /// Where the name label sits: bottom left, or bottom right to stay
+    /// clear of a self view in the bottom-left corner.
+    var labelAlignment: Alignment = .bottomLeading
 
     private static let cornerRadius: CGFloat = 14
     /// Aspect used for camera-off tiles or before the first frame arrives.
@@ -1134,6 +1141,7 @@ private struct ParticipantTile: View {
 
             nameLabel
                 .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: labelAlignment)
 
             // Live caption strip — only shown when captions are enabled and
             // this participant has recent transcribed text. Sits above the
