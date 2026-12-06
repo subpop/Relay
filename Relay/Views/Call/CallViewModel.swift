@@ -1544,6 +1544,8 @@ final class CallViewModel: CallViewModelProtocol {
         /// Logs what each video track sends or receives every ten seconds:
         /// resolution, frame rate, codec and coder, and for sending, the
         /// target bitrate and what limits quality (CPU or bandwidth).
+        /// WebRTC reports whether VideoToolbox encodes in hardware, but not
+        /// whether it decodes in hardware, so only the encoder says.
         func track(
             _ track: Track, didUpdateStatistics statistics: TrackStatistics,
             simulcastStatistics: [VideoCodec: TrackStatistics]
@@ -1567,7 +1569,7 @@ final class CallViewModel: CallViewModelProtocol {
             for stream in statistics.inboundRtpStream {
                 let received = measuredKbps(stream.id, bytes: stream.bytesReceived, timestamp: stream.timestamp)
                 RelayLog.calls.info(
-                    "Receiving \(source, privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps received=\(received.map(String.init) ?? "?", privacy: .public) kbps dropped=\(stream.framesDropped ?? 0) freezes=\(stream.freezeCount ?? 0) codec=\(codec, privacy: .public) decoder=\(stream.decoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientDecoder.map(String.init) ?? "?", privacy: .public)")
+                    "Receiving \(source, privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps received=\(received.map(String.init) ?? "?", privacy: .public) kbps dropped=\(stream.framesDropped ?? 0) freezes=\(stream.freezeCount ?? 0) codec=\(codec, privacy: .public) decoder=\(stream.decoderImplementation ?? "?", privacy: .public)")
             }
         }
 
