@@ -261,7 +261,6 @@ struct CallView: View {
         // Wide enough for the control bar at its widest (microphone and
         // camera with source menus, three buttons) with a margin each side.
         .frame(minWidth: 420, minHeight: 480)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     // MARK: - Connected View (FaceTime-style)
@@ -1064,10 +1063,11 @@ private struct FittedVideoView<Placeholder: View>: View {
         Group {
             if let aspect = viewModel.videoAspectRatio(for: participantID),
                let videoView = viewModel.makeVideoView(for: participantID) {
-                // The clear base takes exactly the space offered, so a filled
-                // video overflows inside it and is clipped, rather than growing
-                // the layout the self view and controls sit in.
-                Color.clear
+                // The base takes exactly the space offered, so a filled video
+                // overflows inside it and is clipped, rather than growing the
+                // layout the self view and controls sit in. It's black, so a
+                // fitted video is letterboxed in black.
+                Color.black
                     .overlay {
                         videoView.aspectRatio(aspect, contentMode: fills ? .fill : .fit)
                     }

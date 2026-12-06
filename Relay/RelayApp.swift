@@ -109,7 +109,9 @@ struct RelayApp: App {
         Window("Call", id: "call") {
             CallWindowView()
                 .environment(\.callManager, callManager)
-                .preferredColorScheme(appearanceMode.colorScheme)
+                // Calls are always dark, like FaceTime, including the
+                // title bar macOS shows in full screen.
+                .preferredColorScheme(.dark)
         }
         // Only a started call opens this window; a Window menu item would
         // open it empty.
