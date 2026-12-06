@@ -116,6 +116,9 @@ struct RelayApp: App {
         .commandsRemoved()
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
+        // A principal window, so a call can go full screen; auxiliary
+        // windows only zoom.
+        .windowManagerRole(.principal)
         .defaultSize(width: 440, height: 600)
         .defaultPosition(.topTrailing)
         .defaultLaunchBehavior(.suppressed)

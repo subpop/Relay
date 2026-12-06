@@ -130,6 +130,7 @@ struct CallWindowView: View {
             }
         }
         .ignoresSafeArea()
+        .windowFullScreenBehavior(.enabled)
         .background(WindowStyler())
         .onChange(of: callManager.hasActiveCall) { _, hasCall in
             if !hasCall {
@@ -146,20 +147,93 @@ struct CallWindowView: View {
 /// Configures the call window to have a fully transparent title bar with
 /// content extending underneath it, while keeping the `.hiddenTitleBar`
 /// window style for drag, resize, and window management support.
+///
+/// Like FaceTime, the window's close, minimize and full-screen buttons
+/// appear while the pointer is over the window and fade away when it
+/// leaves. The tracking area sits on the window's frame view, which
+/// includes the title bar, so moving up to the buttons keeps them shown;
+/// it also reports the pointer over the AppKit video views.
 private struct WindowStyler: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { StylerView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
 
     private class StylerView: NSView {
+        /// The tracking area on the window's frame view, and that view.
+        private var trackingArea: NSTrackingArea?
+        private weak var trackedView: NSView?
+        /// Follow the window entering and leaving full screen.
+        private var fullScreenTasks: [Task<Void, Never>] = []
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if let trackingArea { trackedView?.removeTrackingArea(trackingArea) }
+            trackingArea = nil
+            fullScreenTasks.forEach { $0.cancel() }
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let window else { return }
+            guard let window, let frameView = window.contentView?.superview else { return }
             window.titlebarAppearsTransparent = true
             window.isMovableByWindowBackground = true
-            // Hide the traffic light buttons.
-            window.standardWindowButton(.closeButton)?.isHidden = true
-            window.standardWindowButton(.miniaturizeButton)?.isHidden = true
-            window.standardWindowButton(.zoomButton)?.isHidden = true
+            // Active even while the window isn't key, so hovering over a
+            // call behind other windows still shows its buttons.
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self)
+            frameView.addTrackingArea(area)
+            trackingArea = area
+            trackedView = frameView
+            showWindowButtonsIfPointerInside()
+            followFullScreen(of: window)
+        }
+
+        /// Shows the buttons on entering full screen, and on leaving it
+        /// shows them only if the pointer is over the window.
+        private func followFullScreen(of window: NSWindow) {
+            fullScreenTasks.forEach { $0.cancel() }
+            fullScreenTasks = [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification]
+                .map { name in
+                    Task { [weak self] in
+                        for await _ in NotificationCenter.default.notifications(named: name, object: window) {
+                            self?.showWindowButtonsIfPointerInside()
+                        }
+                    }
+                }
+        }
+
+        private func showWindowButtonsIfPointerInside() {
+            guard let window, let frameView = window.contentView?.superview else { return }
+            let pointer = frameView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            setWindowButtonsVisible(frameView.bounds.contains(pointer), animated: false)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            setWindowButtonsVisible(true, animated: true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            setWindowButtonsVisible(false, animated: true)
+        }
+
+        private func setWindowButtonsVisible(_ isVisible: Bool, animated: Bool) {
+            guard let window else { return }
+            let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                .compactMap { window.standardWindowButton($0) }
+            // In full screen the buttons live in the title bar macOS slides
+            // down on demand, outside the tracked frame; leave them shown.
+            let isFullScreen = window.styleMask.contains(.fullScreen)
+            let alpha: CGFloat = isVisible || isFullScreen ? 1 : 0
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            guard animated, !reduceMotion else {
+                for button in buttons { button.alphaValue = alpha }
+                return
+            }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.2
+                for button in buttons { button.animator().alphaValue = alpha }
+            }
         }
     }
 }
