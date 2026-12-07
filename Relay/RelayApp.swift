@@ -61,6 +61,7 @@ struct RelayApp: App {
             MarkAllRoomsAsReadCommand(client: client)
             SettingsCommands()
             SidebarCommands()
+            SpaceRailCommands()
             InspectorCommands()
             TextSizeCommands()
             CommandGroup(before: .appTermination) {
@@ -499,6 +500,23 @@ struct MarkAllRoomsAsReadCommand: Commands {
     private var canMarkAllRead: Bool {
         guard case .loggedIn = client.authState else { return false }
         return client.rooms.contains { client.displayUnreadCount(for: $0) > 0 }
+    }
+}
+
+// MARK: - Space Rail Commands
+
+/// Adds a rail visibility command beside the sidebar command in the View menu.
+struct SpaceRailCommands: Commands {
+    @AppStorage("showSpaceRail") private var showSpaceRail = true
+
+    var body: some Commands {
+        CommandGroup(before: .sidebar) {
+            if showSpaceRail {
+                Button("Hide Spaces") { showSpaceRail = false }
+            } else {
+                Button("Show Spaces") { showSpaceRail = true }
+            }
+        }
     }
 }
 

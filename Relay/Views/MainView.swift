@@ -28,6 +28,7 @@ struct MainView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(AppActions.self) private var appActions
     @AppStorage("selectedRoomId") private var selectedRoomId: String?
+    @AppStorage("showSpaceRail") private var showSpaceRail = true
     @State private var selectedSpaceId: String?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var showQuickSwitch = false
@@ -240,7 +241,7 @@ struct MainView: View {
     // MARK: - Space Rail
 
     private var showsSpaceRail: Bool {
-        !client.spaces.isEmpty && columnVisibility != .detailOnly
+        showSpaceRail && columnVisibility != .detailOnly
     }
 
     private var railWidth: CGFloat {
