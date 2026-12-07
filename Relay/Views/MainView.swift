@@ -101,29 +101,41 @@ struct MainView: View {
     }
 
     private var navigationContent: some View {
-        HStack(spacing: 0) {
-            if showsSpaceRail {
-                spaceRailView
-            }
-
-            NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            HStack(spacing: 0) {
+                if showsSpaceRail {
+                    spaceRailView
+                }
                 sidebarColumn
-                    .navigationSplitViewColumnWidth(
-                        min: 100,
-                        ideal: 250,
-                        max: 310)
-            } detail: {
-                detailContent
-                    .navigationSplitViewColumnWidth(min: 440, ideal: 540)
-                    .frame(minHeight: 340)
-                    .toolbar { windowToolbarContent }
             }
-            .navigationTitle("")
-            .inspector(isPresented: inspectorPresented) {
-                inspectorContent
-                    .inspectorColumnWidth(260)
+            .frame(minWidth: 100 + railWidth)
+            .navigationSplitViewColumnWidth(
+                min: 100 + railWidth,
+                ideal: 250 + railWidth,
+                max: 310 + railWidth)
+            .toolbar(removing: .sidebarToggle)
+            .toolbar {
+                if columnVisibility != .detailOnly {
+                    ToolbarItem(placement: .automatic) {
+                        Button("Toggle Sidebar", systemImage: "sidebar.left") {
+                            withAnimation {
+                                columnVisibility = .detailOnly
+                            }
+                        }
+                    }
+                    ToolbarSpacer(placement: .automatic)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } detail: {
+            detailContent
+                .navigationSplitViewColumnWidth(min: 440, ideal: 540)
+                .frame(minHeight: 340)
+                .toolbar { windowToolbarContent }
+        }
+        .navigationTitle("")
+        .inspector(isPresented: inspectorPresented) {
+            inspectorContent
+                .inspectorColumnWidth(260)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: searchModel.searchText) { _, _ in
@@ -231,6 +243,10 @@ struct MainView: View {
         !client.spaces.isEmpty && columnVisibility != .detailOnly
     }
 
+    private var railWidth: CGFloat {
+        showsSpaceRail ? SpaceRail.width : 0
+    }
+
     private var spaceRailView: some View {
         SpaceRail(
             spaces: spaceRows,
@@ -263,6 +279,7 @@ struct MainView: View {
             selectedSpaceId: $selectedSpaceId,
             showsAllRoomsSearch: searchModel.isActive,
             isAllRoomsSearch: searchModel.scope == .allRooms,
+            showsToolbarActions: columnVisibility != .detailOnly,
             onAllRoomsSearch: {
                 searchModel.errorReporter = errorReporter
                 searchModel.selectAllRooms(client: client, roomId: selectedRoomId)
@@ -543,6 +560,16 @@ struct MainView: View {
 
     @ToolbarContentBuilder
     private var windowToolbarContent: some ToolbarContent {
+        if columnVisibility == .detailOnly {
+            ToolbarItem(placement: .navigation) {
+                Button("Toggle Sidebar", systemImage: "sidebar.left") {
+                    withAnimation {
+                        columnVisibility = .all
+                    }
+                }
+            }
+            RoomListToolbarActions(placement: .navigation)
+        }
         if let room = currentRoom, room.membership == .invite {
             ToolbarItem(placement: .navigation) {
                 Button("Back", systemImage: "chevron.left") {
@@ -557,6 +584,7 @@ struct MainView: View {
             ToolbarItem(placement: .principal) {
                 toolbarTitleCapsule
             }
+            .visibilityPriority(.high)
             ToolbarItem(placement: .primaryAction) {
                 Button("Start Call", systemImage: "phone.fill") {
                     Task {
@@ -574,6 +602,7 @@ struct MainView: View {
             ToolbarItem(placement: .principal) {
                 toolbarTitleCapsule
             }
+            .visibilityPriority(.high)
         }
     }
 

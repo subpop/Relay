@@ -115,7 +115,6 @@ struct SpaceRail: View {
         }
         .scrollIndicators(.hidden)
         .frame(width: Self.width)
-        .background(.regularMaterial)
         .accessibilityLabel("Spaces")
     }
 

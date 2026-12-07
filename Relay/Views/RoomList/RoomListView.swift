@@ -22,11 +22,11 @@ import SwiftUI
 struct RoomListView: View {
     @Environment(RelayClient.self) private var client
     @Environment(\.errorReporter) private var errorReporter
-    @Environment(AppActions.self) private var appActions
     @Binding var selectedRoomId: String?
     @Binding var selectedSpaceId: String?
     let showsAllRoomsSearch: Bool
     let isAllRoomsSearch: Bool
+    let showsToolbarActions: Bool
     let onAllRoomsSearch: () -> Void
     let onSelectedRoomReselected: () -> Void
 
@@ -132,9 +132,8 @@ struct RoomListView: View {
         .animation(.default, value: invites.map(\.id))
         .focusSection()
         .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                browseRoomsButton
-                sortMenu
+            if showsToolbarActions {
+                RoomListToolbarActions(placement: .automatic)
             }
         }
         .overlay {
@@ -154,6 +153,23 @@ struct RoomListView: View {
             Button("Decline", role: .destructive, action: { declineInvite(invite) })
         } message: { invite in
             Text("Decline the invitation to \"\(invite.name)\"? You'll need to be re-invited to join later.")
+        }
+    }
+}
+
+struct RoomListToolbarActions: ToolbarContent {
+    let placement: ToolbarItemPlacement
+    @Environment(AppActions.self) private var appActions
+    @AppStorage("roomSortOrder") private var sortOrder: RoomSortOrder = .lastMessage
+    @AppStorage("roomSortDirection") private var sortDirection: RoomSortDirection = .descending
+    @AppStorage("roomTypeFilter") private var typeFilter: RoomTypeFilter = .all
+    @AppStorage("showArchivedRooms") private var showArchivedRooms = false
+    @AppStorage("showUnreadRoomsOnly") private var showUnreadOnly = false
+
+    var body: some ToolbarContent {
+        ToolbarItemGroup(placement: placement) {
+            browseRoomsButton
+            sortMenu
         }
     }
 
@@ -601,6 +617,7 @@ extension RoomListView {
         selectedSpaceId: $space,
         showsAllRoomsSearch: false,
         isAllRoomsSearch: false,
+        showsToolbarActions: true,
         onAllRoomsSearch: {},
         onSelectedRoomReselected: {}
     )
@@ -615,6 +632,7 @@ extension RoomListView {
         selectedSpaceId: .constant(nil),
         showsAllRoomsSearch: false,
         isAllRoomsSearch: false,
+        showsToolbarActions: true,
         onAllRoomsSearch: {},
         onSelectedRoomReselected: {}
     )
@@ -632,6 +650,7 @@ extension RoomListView {
         selectedSpaceId: $selectedSpaceId,
         showsAllRoomsSearch: true,
         isAllRoomsSearch: true,
+        showsToolbarActions: true,
         onAllRoomsSearch: {},
         onSelectedRoomReselected: {}
     )

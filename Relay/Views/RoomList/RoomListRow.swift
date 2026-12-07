@@ -23,7 +23,7 @@ struct RoomListRow: View {
     @AppStorage("appearance.showUnreadCounts") private var showUnreadCounts = true
     @State private var rowWidth: CGFloat = 0
 
-    private static let compactThreshold: CGFloat = 100
+    private static let compactThreshold: CGFloat = 140
 
     /// The width to use for the compact/full decision: the room list's
     /// shared, settle-gated width when available, falling back to this
