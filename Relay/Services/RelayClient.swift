@@ -431,10 +431,14 @@ final class RelayClient {
     /// availability, sync-mode preference changes).
     private var lifecycleObservers: [NSObjectProtocol] = []
 
-    init(keychain: any KeyStore = KeychainKeyStore()) {
+    init(
+        keychain: any KeyStore = KeychainKeyStore(),
+        transportConfiguration: MatrixTransport.Configuration = .init()
+    ) {
         self.keychain = keychain
         sessionPersistence = RelaySessionPersistence(keychain: keychain)
-        sessionAuthentication = RelaySessionAuthentication(keychain: keychain)
+        sessionAuthentication = RelaySessionAuthentication(
+            keychain: keychain, transportConfiguration: transportConfiguration)
         lifecycleObservers = [
             NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification, object: nil,

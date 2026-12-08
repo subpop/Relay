@@ -21,9 +21,14 @@ import OSLog
 @MainActor
 final class RelaySessionAuthentication {
     private let keychain: any KeyStore
+    private let transportConfiguration: MatrixTransport.Configuration
 
-    init(keychain: any KeyStore) {
+    init(
+        keychain: any KeyStore,
+        transportConfiguration: MatrixTransport.Configuration = .init()
+    ) {
         self.keychain = keychain
+        self.transportConfiguration = transportConfiguration
     }
 
     func restore(data: Data?) async -> (client: MatrixClient, userId: String)? {
@@ -50,7 +55,8 @@ final class RelaySessionAuthentication {
             oidcClientId: stored.oidcClientId,
             oidcTokenEndpoint: stored.oidcTokenEndpoint,
             expiresAt: stored.expiresAt,
-            keystore: keychain)
+            keystore: keychain,
+            transportConfiguration: transportConfiguration)
         return (client, stored.userId)
     }
 
@@ -60,7 +66,8 @@ final class RelaySessionAuthentication {
             user: username,
             password: password,
             deviceDisplayName: "Relay (macOS)",
-            keystore: keychain)
+            keystore: keychain,
+            transportConfiguration: transportConfiguration)
     }
 
     func oauthLogin(
@@ -71,7 +78,8 @@ final class RelaySessionAuthentication {
             homeserver: Self.homeserverURL(homeserver), clientName: "Relay",
             clientURI: "https://subpop.github.io/Relay",
             logoURI: "https://subpop.github.io/Relay/logo-256.png",
-            redirectURI: "io.github.subpop.relay:/")
+            redirectURI: "io.github.subpop.relay:/",
+            transportConfiguration: transportConfiguration)
         let callback = try await openURL(pending.authorizationURL)
         guard
             let components = URLComponents(url: callback, resolvingAgainstBaseURL: false),
