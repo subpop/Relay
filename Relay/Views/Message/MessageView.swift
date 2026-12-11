@@ -39,6 +39,9 @@ struct MessageView: View {
     /// Whether to show URL previews for text messages that contain a link.
     var showURLPreviews: Bool = false
 
+    /// Whether to show the gallery grid control in gallery messages.
+    var showsGalleryGridButton = true
+
     /// Upload progress (0 to 1) when this message is a locally-staged
     /// attachment still uploading, or nil otherwise.
     var uploadProgress: Double? = nil
@@ -191,6 +194,7 @@ struct MessageView: View {
             message: message,
             isOutgoing: isOutgoing,
             showURLPreviews: showURLPreviews,
+            showsGalleryGridButton: showsGalleryGridButton,
             uploadProgress: uploadProgress,
             decryptionFailure: decryptionFailure,
             onPresentReactionPicker: {

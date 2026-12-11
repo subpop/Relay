@@ -17,11 +17,22 @@ import MatrixKit
 import QuickLook
 import SwiftUI
 
+/// The data and interactions needed to show a gallery outside its message row.
+struct GalleryGridPresentation: Identifiable {
+    let id = UUID()
+    let items: [GalleryItem]
+    let selectedIndex: Binding<Int?>
+    let onSelect: (Int) -> Void
+    let onQuickLook: (Int) -> Void
+}
+
 /// Renders a gallery message (MSC4274): images and videos as a slightly
 /// fanned stack of cards that you drag to flip through, and a bubble below
 /// holding audio and file items as compact rows and the shared caption.
 struct GalleryMessageView: View {
     @Environment(RelayClient.self) private var client
+    @Environment(\.timelineActions) private var timelineActions
+    @Environment(\.swipeOffset) private var swipeOffset
     @Environment(\.errorReporter) private var errorReporter
     @AppStorage("appearance.coloredBubbles") private var coloredBubbles = false
 
@@ -32,6 +43,8 @@ struct GalleryMessageView: View {
 
     /// Upload progress (0 to 1) while the gallery is still being sent.
     var uploadProgress: Double? = nil
+
+    var showsGalleryGridButton = true
 
     @State private var deck = GalleryDeck()
     /// The deck as it was when the current drag began, nil when idle.
@@ -102,6 +115,18 @@ struct GalleryMessageView: View {
         Task { await openQuickLook(for: index) }
     }
 
+    private func presentGalleryGrid() {
+        guard visualItems.count > 1 else { return }
+        timelineActions.presentGalleryGrid(
+            GalleryGridPresentation(
+                items: visualItems,
+                selectedIndex: $selectedGalleryIndex,
+                onSelect: selectGalleryItem,
+                onQuickLook: previewGalleryItem
+            )
+        )
+    }
+
     private func openQuickLook(for selectedIndex: Int) async {
         guard !isLoadingQuickLook, visualItems.indices.contains(selectedIndex) else { return }
         isLoadingQuickLook = true
@@ -161,6 +186,19 @@ struct GalleryMessageView: View {
         }
         .frame(width: Self.width, height: Self.cardSize + Self.fanMargin)
         .gesture(flipGesture(count: count))
+        .overlay(alignment: isOutgoing ? .leading : .trailing) {
+            if count > 1, showsGalleryGridButton, swipeOffset <= 0 {
+                Button("Show Gallery Grid", systemImage: "square.grid.2x2") {
+                    presentGalleryGrid()
+                }
+                .foregroundStyle(.secondary)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .help("Show Gallery Grid")
+                .padding(.vertical, 8)
+                .padding(isOutgoing ? .leading : .trailing, isOutgoing ? -16 : 16)
+            }
+        }
         .overlay(alignment: .bottom) {
             if let uploadProgress {
                 ProgressView(value: uploadProgress)
@@ -232,7 +270,7 @@ struct GalleryMessageView: View {
 }
 
 /// Renders one visual item in the fanned gallery stack.
-private struct GalleryMediaTile: View {
+struct GalleryMediaTile: View {
     let item: GalleryItem
     let allItems: [GalleryItem]
     let size: CGFloat

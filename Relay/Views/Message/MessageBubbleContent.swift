@@ -33,6 +33,9 @@ struct MessageBubbleContent: View {
     /// Whether to show URL previews for text messages that contain a link.
     var showURLPreviews: Bool = false
 
+    /// Whether to show the gallery grid control in gallery messages.
+    var showsGalleryGridButton: Bool = true
+
     /// Upload progress (0 to 1) when this message is a locally-staged
     /// attachment still uploading, or nil otherwise.
     var uploadProgress: Double? = nil
@@ -259,7 +262,8 @@ struct MessageBubbleContent: View {
         VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 2) {
             GalleryMessageView(
                 message: message, caption: body, items: items,
-                isOutgoing: isOutgoing, uploadProgress: uploadProgress)
+                isOutgoing: isOutgoing, uploadProgress: uploadProgress,
+                showsGalleryGridButton: showsGalleryGridButton)
 
             if case .failed(let reason) = message.sendState {
                 sendFailedLabel(reason)

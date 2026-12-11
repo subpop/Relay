@@ -109,6 +109,9 @@ final class TimelineActions: Equatable {
     /// Parameters: (event ID, bubble frame in global coordinates).
     var updateReactionPickerFrame: (String, CGRect) -> Void = { _, _ in }
 
+    /// Presents a gallery's visual items in a timeline-wide thumbnail grid.
+    var presentGalleryGrid: (GalleryGridPresentation) -> Void = { _ in }
+
     /// Dismisses the highlight animation on the currently highlighted message.
     var highlightDismissed: () -> Void = {}
 
@@ -157,6 +160,7 @@ final class TimelineActions: Equatable {
         handleContextAction: @escaping (TimelineRowContextAction) -> Void,
         presentReactionPicker: @escaping (String, CGRect, Bool) -> Void,
         updateReactionPickerFrame: @escaping (String, CGRect) -> Void,
+        presentGalleryGrid: @escaping (GalleryGridPresentation) -> Void,
         members: [RoomMemberDetails]
     ) {
         self.toggleReaction = { messageId, key in
@@ -195,6 +199,7 @@ final class TimelineActions: Equatable {
         self.contextAction = handleContextAction
         self.presentReactionPicker = presentReactionPicker
         self.updateReactionPickerFrame = updateReactionPickerFrame
+        self.presentGalleryGrid = presentGalleryGrid
         self.highlightDismissed = {
             setHighlightedMessage(nil)
         }

@@ -91,6 +91,25 @@ struct GalleryTests {
         #expect(GalleryDeck().drawOrder(count: 0) == [])
     }
 
+    @Test func galleryGridUsesTheLargestSquareCellsThatFit() {
+        let layout = GalleryGridLayout.fitting(
+            count: 4, in: CGSize(width: 220, height: 220), spacing: 12)
+
+        #expect(layout.columns == 2)
+        #expect(layout.rows == 2)
+        #expect(layout.itemSize == 104)
+        #expect(layout.gridSize == CGSize(width: 220, height: 220))
+    }
+
+    @Test func galleryGridKeepsMinimumSizeAndReportsScrollOverflow() {
+        let layout = GalleryGridLayout.fitting(
+            count: 100, in: CGSize(width: 240, height: 200), spacing: 12)
+
+        #expect(layout.columns == 4)
+        #expect(layout.itemSize == GalleryGridLayout.minimumItemSize)
+        #expect(layout.gridSize.height > 200)
+    }
+
     @Test func deckCanSelectAGalleryItem() {
         var deck = GalleryDeck()
         deck.select(2, count: 4)

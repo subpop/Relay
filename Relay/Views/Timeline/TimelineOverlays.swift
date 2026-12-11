@@ -50,7 +50,8 @@ struct ReplyPreviewOverlay: View {
                     message: reply,
                     isOutgoing: reply.sender.value == actions.currentUserID,
                     isLastInGroup: true,
-                    showSenderName: reply.sender.value != actions.currentUserID
+                    showSenderName: reply.sender.value != actions.currentUserID,
+                    showsGalleryGridButton: false
                 )
                 .environment(\.timelineActions, actions)
                 .allowsHitTesting(false)
@@ -85,6 +86,83 @@ struct DropTargetOverlay: View {
             .allowsHitTesting(false)
             .transition(.opacity)
         }
+    }
+}
+
+/// Displays a gallery's visual media over the room pane.
+struct GalleryGridOverlay: View {
+    let presentation: GalleryGridPresentation
+    let onDismiss: () -> Void
+
+    private static let spacing: CGFloat = 12
+    private static let inset: CGFloat = 24
+
+    var body: some View {
+        GeometryReader { proxy in
+            let availableSize = CGSize(
+                width: max(0, proxy.size.width - Self.inset * 2),
+                height: max(0, proxy.size.height - Self.inset * 2)
+            )
+            let layout = GalleryGridLayout.fitting(
+                count: presentation.items.count,
+                in: availableSize,
+                spacing: Self.spacing
+            )
+            let columns = Array(
+                repeating: GridItem(.fixed(layout.itemSize), spacing: Self.spacing),
+                count: layout.columns
+            )
+
+            ZStack {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .ignoresSafeArea()
+
+                Button(action: onDismiss) {
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Gallery Grid")
+
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: Self.spacing) {
+                        ForEach(presentation.items.indices, id: \.self) { index in
+                            GalleryMediaTile(
+                                item: presentation.items[index],
+                                allItems: presentation.items,
+                                size: layout.itemSize,
+                                isSelected: presentation.selectedIndex.wrappedValue == index,
+                                onSelect: { presentation.onSelect(index) },
+                                onQuickLook: {
+                                    onDismiss()
+                                    presentation.onQuickLook(index)
+                                }
+                            )
+                            .background(.thickMaterial)
+                            .clipShape(.rect(cornerRadius: 10))
+                        }
+                    }
+                }
+                .scrollIndicators(.visible)
+                .frame(
+                    width: layout.gridSize.width,
+                    height: min(layout.gridSize.height, availableSize.height)
+                )
+                .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button("Close Gallery Grid", systemImage: "xmark", action: onDismiss)
+                    .keyboardShortcut(.cancelAction)
+                    .help("Close Gallery Grid")
+            }
+        }
+        .transition(.opacity)
     }
 }
 

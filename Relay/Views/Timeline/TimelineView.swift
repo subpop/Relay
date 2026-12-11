@@ -78,6 +78,7 @@ struct TimelineView: View {
     @State private var memberSnapshotTask: Task<Void, Never>?
     @State private var anchoredMessageId: String?
     @State private var isTimelineDropTargeted = false
+    @State private var galleryGridPresentation: GalleryGridPresentation?
     @State private var timelineActionsRef = TimelineActions()
     @State private var successorRoomId: String?
     @State private var reactionPickerState = ReactionPickerState()
@@ -238,6 +239,19 @@ struct TimelineView: View {
             .overlay {
                 DropTargetOverlay(readOnly: readOnly, isTargeted: isTimelineDropTargeted)
             }
+            .overlay {
+                if let galleryGridPresentation {
+                    GalleryGridOverlay(
+                        presentation: galleryGridPresentation,
+                        onDismiss: {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                self.galleryGridPresentation = nil
+                            }
+                        }
+                    )
+                    .zIndex(1)
+                }
+            }
             .task {
                 if !readOnly {
                     await client.subscribeToOpenRoom(RoomId(unchecked: roomId))
@@ -278,6 +292,11 @@ struct TimelineView: View {
                     updateReactionPickerFrame: { [self] messageId, frame in
                         guard messageId == reactionPickerState.messageId else { return }
                         reactionPickerState.bubbleFrame = frame
+                    },
+                    presentGalleryGrid: { [self] presentation in
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            galleryGridPresentation = presentation
+                        }
                     },
                     members: compose.members
                 )
