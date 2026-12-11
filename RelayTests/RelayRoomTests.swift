@@ -438,6 +438,171 @@ struct RelayRoomTests {
         #expect(built.memberDetails[UserId(unchecked: "@alice:example.com")]?.displayname == "Alice")
     }
 
+    @Test func builderIncrementalUpdateMatchesFullRebuild() async throws {
+        let container = try MatrixStore.makeInMemory()
+        let context = ModelContext(container)
+        let roomA = SDRoom(
+            roomId: "!a:example.com", membership: Membership.join.rawValue,
+            name: "Before")
+        let roomB = SDRoom(
+            roomId: "!b:example.com", membership: Membership.join.rawValue,
+            name: "Unchanged")
+        context.insert(roomA)
+        context.insert(roomB)
+        for (room, user, name) in [
+            (roomA, "@alice:example.com", "Alice"),
+            (roomB, "@bob:example.com", "Bob"),
+        ] {
+            let member = SDRoomMember(
+                roomId: room.roomId, userId: user,
+                membership: Membership.join.rawValue, displayname: name)
+            member.room = room
+            context.insert(member)
+        }
+        try context.save()
+
+        let builder = RoomIndexBuilder(
+            container: container, localUser: UserId(unchecked: "@me:example.com"))
+        let initial = await builder.rebuild()
+        roomA.name = "After"
+        try context.save()
+
+        let incremental = try await builder.update(
+            roomIds: [RoomId(unchecked: roomA.roomId)])
+        let unchanged = try #require(
+            incremental.joined.first { $0.roomId == RoomId(unchecked: roomB.roomId) })
+        let originalUnchanged = try #require(
+            initial.joined.first { $0.roomId == RoomId(unchecked: roomB.roomId) })
+        #expect(incremental.joined.first { $0.roomId == RoomId(unchecked: roomA.roomId) }?.name == "After")
+        #expect(unchanged == originalUnchanged)
+
+        roomA.membership = Membership.invite.rawValue
+        try context.save()
+        let movedToInvite = try await builder.update(
+            roomIds: [RoomId(unchecked: roomA.roomId)])
+        #expect(!movedToInvite.joined.contains { $0.roomId == RoomId(unchecked: roomA.roomId) })
+        #expect(movedToInvite.invited.contains { $0.roomId == RoomId(unchecked: roomA.roomId) })
+
+        let rebuilt = await builder.rebuild()
+        #expect(Set(movedToInvite.joined) == Set(rebuilt.joined))
+        #expect(Set(movedToInvite.invited) == Set(rebuilt.invited))
+        #expect(movedToInvite.spaceChildren == rebuilt.spaceChildren)
+    }
+
+    @Test func writerChangeStreamSkipsEmptyAndTypingOnlyDeltas() async throws {
+        let container = try MatrixStore.makeInMemory()
+        let writer = MatrixStoreWriter(modelContainer: container)
+        let roomId = RoomId(unchecked: "!changes:example.com")
+        let stream = await writer.changes()
+        var changes = stream.makeAsyncIterator()
+
+        try await writer.apply(SyncDelta(
+            nextBatch: BatchToken("s1"), joined: [roomId: JoinedRoomDelta()]))
+        let createdRoom = await changes.next()
+        #expect(createdRoom?.roomIds == [roomId])
+
+        try await writer.apply(SyncDelta(nextBatch: BatchToken("s2")))
+        try await writer.apply(SyncDelta(
+            nextBatch: BatchToken("s3"),
+            joined: [roomId: JoinedRoomDelta(ephemeral: [
+                BasicEvent(type: "m.typing", content: [:]),
+            ])]))
+
+        let message = MessageEvent(
+            type: "m.room.message", eventId: EventId(unchecked: "$message"),
+            sender: UserId(unchecked: "@alice:example.com"), roomId: roomId,
+            originServerTs: 1,
+            content: ["msgtype": .string("m.text"), "body": .string("Hello")])
+        try await writer.apply(SyncDelta(
+            nextBatch: BatchToken("s4"),
+            joined: [roomId: JoinedRoomDelta(timeline: [message])]))
+        let change = await changes.next()
+        #expect(change?.roomIds == [roomId])
+        #expect(change?.requiresFullRefresh == false)
+    }
+
+    @Test func writerChangeStreamRequestsFullRefreshForGlobalChanges() async throws {
+        let container = try MatrixStore.makeInMemory()
+        let writer = MatrixStoreWriter(modelContainer: container)
+        let roomId = RoomId(unchecked: "!space:example.com")
+        let stream = await writer.changes()
+        var changes = stream.makeAsyncIterator()
+
+        try await writer.apply(SyncDelta(
+            nextBatch: BatchToken("s1"),
+            accountData: [BasicEvent(type: "m.direct", content: [:])]))
+        let directChange = await changes.next()
+        #expect(directChange?.requiresFullRefresh == true)
+        #expect(directChange?.roomIds.isEmpty == true)
+
+        let edge = MessageEvent(
+            type: "m.space.child", eventId: EventId(unchecked: "$edge"),
+            sender: UserId(unchecked: "@alice:example.com"), roomId: roomId,
+            stateKey: "!child:example.com", originServerTs: 1,
+            content: ["via": .array([.string("example.com")])])
+        try await writer.apply(SyncDelta(
+            nextBatch: BatchToken("s2"),
+            joined: [roomId: JoinedRoomDelta(state: [edge])]))
+        let graphChange = await changes.next()
+        #expect(graphChange?.requiresFullRefresh == true)
+        #expect(graphChange?.roomIds == [roomId])
+
+        try await writer.setHierarchy([], nextBatch: nil, for: roomId)
+        let localGraphChange = await changes.next()
+        #expect(localGraphChange?.requiresFullRefresh == true)
+        #expect(localGraphChange?.roomIds.isEmpty == true)
+    }
+
+    @Test func writerUnreadRecomputeTracksOnlyUnreadMessages() async throws {
+        let container = try MatrixStore.makeInMemory()
+        let writer = MatrixStoreWriter(modelContainer: container)
+        let roomId = RoomId(unchecked: "!unread:example.com")
+        let localUser = UserId(unchecked: "@me:example.com")
+        try await writer.setLocalUser(localUser)
+
+        func message(_ id: String, sender: UserId, ts: Int) -> MessageEvent {
+            MessageEvent(
+                type: "m.room.message", eventId: EventId(unchecked: id),
+                sender: sender, roomId: roomId, originServerTs: ts,
+                content: ["msgtype": .string("m.text"), "body": .string(id)])
+        }
+
+        let events = [
+            message("$read", sender: UserId(unchecked: "@alice:example.com"), ts: 10),
+            message("$unread", sender: UserId(unchecked: "@alice:example.com"), ts: 20),
+            message("$own", sender: localUser, ts: 30),
+            message("$later", sender: UserId(unchecked: "@bob:example.com"), ts: 40),
+        ]
+        try await writer.apply(SyncDelta(
+            nextBatch: BatchToken("s1"),
+            joined: [roomId: JoinedRoomDelta(timeline: events, unreadCount: 0)]))
+        try await writer.setFullyRead(roomId: roomId, eventId: EventId(unchecked: "$read"))
+
+        let context = ModelContext(container)
+        let id = roomId.value
+        var stored = try #require(try context.fetch(
+            FetchDescriptor<SDRoom>(predicate: #Predicate { $0.roomId == id })).first)
+        #expect(stored.effectiveUnread == 2)
+        #expect(stored.firstUnreadEventId == "$unread")
+
+        try await writer.apply(SyncDelta(nextBatch: BatchToken("s2")))
+        stored = try #require(try context.fetch(
+            FetchDescriptor<SDRoom>(predicate: #Predicate { $0.roomId == id })).first)
+        #expect(stored.effectiveUnread == 2)
+        #expect(stored.firstUnreadEventId == "$unread")
+
+        try await writer.apply(SyncDelta(
+            nextBatch: BatchToken("s3"),
+            joined: [roomId: JoinedRoomDelta(timeline: [
+                message("$new", sender: UserId(unchecked: "@bob:example.com"), ts: 50),
+            ])]))
+        let updatedContext = ModelContext(container)
+        stored = try #require(try updatedContext.fetch(
+            FetchDescriptor<SDRoom>(predicate: #Predicate { $0.roomId == id })).first)
+        #expect(stored.effectiveUnread == 3)
+        #expect(stored.firstUnreadEventId == "$unread")
+    }
+
     @Test func builderPreviewFallsBackPastRedactedNewestMessage() async throws {
         // Regression: redacting the newest message blanked the room-list
         // preview (pruned content decodes as no message). The index must

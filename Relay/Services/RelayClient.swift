@@ -356,9 +356,8 @@ final class RelayClient {
     /// Rooms whose stored image packs were reconciled with server state this session.
     @ObservationIgnored private var imagePackRefreshedRooms: Set<RoomId> = []
     /// Store-backed room snapshots driving the room list and cached
-    /// room presentation. Rebuilt off the main thread after each sync
-    /// delta (see `scheduleRoomCacheRebuild()`); `@Observable`
-    /// invalidation refreshes readers when it is reassigned.
+    /// room presentation. Writer invalidations refresh changed rooms, while
+    /// full refreshes cover store attachment and cross-room changes.
     private var cachedRooms: [RelayRoom] = []
     /// Server-accepted joins shown immediately until sync persists them.
     private var pendingJoinedRooms: [String: RelayRoom] = [:]
@@ -375,11 +374,11 @@ final class RelayClient {
     /// In-flight one-page history fetches, keyed by room ID.
     @ObservationIgnored private var joinedRoomHistoryBackfillTasks: [String: Task<Void, Never>] = [:]
     var messageSender: MessageSender? { roomStore.messageSender }
-    /// Typing state folded from sync ephemeral. Fed by the delta
-    /// monitor; revision bumps wake timelines without re-rendering.
+    /// Typing state folded from sync ephemeral. Typing revisions wake
+    /// indicators without triggering room-index or timeline refreshes.
     private let typingTracker = TypingTracker()
-    /// Per-room revision counters, bumped for every room touched by a
-    /// sync delta. Timelines observe their room's entry to refresh.
+    /// Per-room revision counters, bumped when a persisted room snapshot
+    /// changes. Timelines observe their room's entry to refresh.
     var roomRevisions: [String: UInt64] = [:]
     /// Typing revision counters, bumped for rooms with typing-ephemeral
     /// traffic. Observed separately from `roomRevisions` so typing
@@ -659,7 +658,7 @@ final class RelayClient {
         do {
             try await initialSyncRoundTrip()
             guard sessionPersistence.generation == generation, self.client === client else { return }
-            await scheduleRoomCacheRebuild().value
+            await scheduleRoomCacheUpdate(.full).value
             guard sessionPersistence.generation == generation, self.client === client else { return }
             syncState = .running
             await refreshNotificationModes()
@@ -893,7 +892,7 @@ final class RelayClient {
         guard let writer = storeWriter else { return }
         do {
             try await writer.setFullyRead(roomId: roomId, eventId: eventId)
-            await scheduleRoomCacheRebuild().value
+            await scheduleRoomCacheUpdate(.rooms([roomId])).value
             bumpRevision(roomId)
         } catch {
             RelayLog.timeline.warning(
@@ -1629,7 +1628,7 @@ final class RelayClient {
                 matrixRoomId,
                 localUser: client.userId,
                 isDirect: storedRoom(matrixRoomId)?.isDirect ?? false)
-            await scheduleRoomCacheRebuild().value
+            await scheduleRoomCacheUpdate(.rooms([matrixRoomId])).value
             let storedIsSpace = storedRoom(matrixRoomId)?.isSpace ?? false
             details.isDirect = RoomPresentation.presentsAsDirect(
                 isDirect: details.isDirect,
@@ -2295,7 +2294,7 @@ final class RelayClient {
             for roomId in trimmed {
                 bumpRevision(roomId)
             }
-            scheduleRoomCacheRebuild()
+            scheduleRoomCacheUpdate(.rooms(Set(trimmed)))
             RelayLog.store.info(
                 "Retention trim (\(retention.rawValue, privacy: .public)) pruned \(trimmed.count) rooms")
             recordActivity("Trimmed cached messages in \(trimmed.count) rooms")
@@ -2422,10 +2421,10 @@ final class RelayClient {
         // Attach the normalized store before the first sync: every delta
         // persists through the writer, and the stored cursor turns the
         // first sync incremental on relaunch. Rooms render from disk
-        // immediately (see `scheduleRoomCacheRebuild()`), before sync completes.
+        // immediately (see `scheduleRoomCacheUpdate(.full)`), before sync completes.
         await openStore(for: client)
         guard sessionPersistence.generation == generation, self.client === client else { return }
-        scheduleRoomCacheRebuild()
+        scheduleRoomCacheUpdate(.full)
         RelayLog.store.debug("Store attached")
         syncState = .syncing
         do {
@@ -2433,7 +2432,7 @@ final class RelayClient {
             try await initialSyncRoundTrip()
             guard sessionPersistence.generation == generation, self.client === client else { return }
             RelayLog.sync.debug("Initial sync request done")
-            await scheduleRoomCacheRebuild().value
+            await scheduleRoomCacheUpdate(.full).value
             guard sessionPersistence.generation == generation, self.client === client else { return }
             // Heal rooms whose avatar update sync missed (e.g. delivered
             // only inside a timeline window): one cheap state-event fetch
@@ -2467,7 +2466,7 @@ final class RelayClient {
                 for room in self.rooms {
                     self.bumpRevision(room.roomId)
                 }
-                self.scheduleRoomCacheRebuild()
+                self.scheduleRoomCacheUpdate(.full)
                 RelayLog.store.info(
                     "Startup retry decrypted \(count, privacy: .public) stored events")
                 self.recordActivity("Retried decryption for stored messages")
@@ -2850,11 +2849,16 @@ final class RelayClient {
             "joined rooms \(delta.joined.count)")
         defer { syncSignposter.endInterval("handleSyncDelta", state) }
         syncStats.record(delta: delta)
-        // The writer persisted this delta before fanning it out, so the
-        // cache rebuild below observes it. Revision bumps wake timelines.
+        // The writer's change stream refreshes room snapshots; revisions
+        // wake timelines independently of that work.
         for roomId in delta.joined.keys {
-            syncJoinedRoomIds.insert(roomId.value)
-            roomRevisions[roomId.value, default: 0] += 1
+            let id = roomId.value
+            if cachedRooms.contains(where: { $0.id == id }) {
+                pendingJoinedRooms[id] = nil
+                syncJoinedRoomIds.remove(id)
+            } else {
+                syncJoinedRoomIds.insert(id)
+            }
         }
         for (roomId, joined) in delta.joined
         where pendingJoinedRoomHistoryBackfills.contains(roomId.value)
@@ -2868,15 +2872,10 @@ final class RelayClient {
             else { continue }
             startJoinedRoomHistoryBackfill(roomId: roomId, from: prevBatch)
         }
-        for roomId in delta.invited.keys {
-            roomRevisions[roomId.value, default: 0] += 1
-        }
         for roomId in delta.left.keys {
             pendingJoinedRooms[roomId.value] = nil
             syncJoinedRoomIds.remove(roomId.value)
-            roomRevisions[roomId.value, default: 0] += 1
         }
-        scheduleRoomCacheRebuild()
         await updateTyping(from: delta)
         guard let client, let myId = client.userId else { return }
         logMembershipTransitions(delta)
@@ -2915,7 +2914,7 @@ final class RelayClient {
                     prevBatch: page.end.map { BatchToken($0) })
                 guard !Task.isCancelled, self.storeWriter === writer else { return }
                 self.roomRevisions[roomKey, default: 0] += 1
-                self.scheduleRoomCacheRebuild()
+                self.scheduleRoomCacheUpdate(.rooms([roomId]))
             } catch {
                 guard !Task.isCancelled else { return }
                 RelayLog.timeline.debug(
@@ -3147,32 +3146,43 @@ final class RelayClient {
     /// space/search enrichment reads from it. The stored sync cursor
     /// makes the first sync incremental on relaunch.
     private func openStore(for client: MatrixClient) async {
-        if await roomStore.open(for: client, isCurrent: { [weak self, weak client] in
-            guard let self, let client else { return false }
-            return self.client === client
-        }) {
+        if await roomStore.open(
+            for: client,
+            onChange: { [weak self] changes in
+                guard let self else { return }
+                for roomId in changes.roomIds {
+                    self.roomRevisions[roomId.value, default: 0] += 1
+                }
+                self.scheduleRoomCacheUpdate(
+                    changes.requiresFullRefresh ? .full : .rooms(changes.roomIds))
+            },
+            isCurrent: { [weak self, weak client] in
+                guard let self, let client else { return false }
+                return self.client === client
+            })
+        {
             await typingTracker.setLocalUser(client.userId)
         }
     }
 
-    /// Schedule a background rebuild of the room snapshots. Called
-    /// after the store attaches (instant launch from disk), after the
-    /// initial sync, and after every live delta. Finished snapshots are
-    /// assigned on the main actor, driving `@Observable` invalidation
-    /// for every room-list reader. Bursts coalesce: at most one rebuild
-    /// runs at a time, and requests landing mid-rebuild run once more.
-    /// Returns the in-flight task so callers that need `rooms` to be
-    /// current (e.g. before computing notification modes) can await it.
+    /// Schedule a room-index refresh from a persisted-change invalidation.
+    /// Full snapshots are used for store attachment and cross-room changes;
+    /// ordinary writes update only the affected room snapshots.
     @discardableResult
-    private func scheduleRoomCacheRebuild() -> Task<Void, Never> {
+    private func scheduleRoomCacheUpdate(
+        _ invalidation: RoomIndexInvalidation
+    ) -> Task<Void, Never> {
         guard roomStore.container != nil else {
-            cachedRooms = []
-            pendingJoinedRooms = [:]
-            syncJoinedRoomIds = []
-            cachedInvitedRooms = []
+            if case .full = invalidation {
+                cachedRooms = []
+                pendingJoinedRooms = [:]
+                syncJoinedRoomIds = []
+                cachedInvitedRooms = []
+                spaceChildIds = [:]
+            }
             return Task {}
         }
-        return roomStore.scheduleRebuild { [weak self] joined, invited, children in
+        return roomStore.scheduleUpdate(invalidation) { [weak self] joined, invited, children in
             guard let self else { return }
             let joinedRoomIds = Set(joined.map(\.id))
             let syncedPendingIds = syncJoinedRoomIds.intersection(joinedRoomIds)
@@ -3270,7 +3280,7 @@ final class RelayClient {
               (try? await client.rooms.members(roomId)) != nil
         else { return }
         fullMembersRefreshAt[roomId.value] = Date()
-        await scheduleRoomCacheRebuild().value
+        await scheduleRoomCacheUpdate(.rooms([roomId])).value
     }
 
     /// Live-window payload for a room, fetched independently of the
@@ -3300,7 +3310,7 @@ final class RelayClient {
         guard !events.isEmpty, let writer = storeWriter else { return }
         do {
             try await writer.insertHistory(events, roomId: roomId)
-            await scheduleRoomCacheRebuild().value
+            await scheduleRoomCacheUpdate(.rooms([roomId])).value
             bumpRevision(roomId)
         } catch {
             RelayLog.timeline.debug(
@@ -3315,7 +3325,7 @@ final class RelayClient {
         guard let writer = storeWriter else { return }
         do {
             try await writer.prependHistory(events, roomId: roomId, prevBatch: prevBatch)
-            await scheduleRoomCacheRebuild().value
+            await scheduleRoomCacheUpdate(.rooms([roomId])).value
             bumpRevision(roomId)
         } catch {
             RelayLog.timeline.debug(
@@ -3342,7 +3352,7 @@ final class RelayClient {
             let url = try? MXCURI(urlString)
         else { return false }
         try? await writer.adoptAvatarURL(url, roomId: roomId)
-        scheduleRoomCacheRebuild()
+        scheduleRoomCacheUpdate(.rooms([roomId]))
         return true
     }
 

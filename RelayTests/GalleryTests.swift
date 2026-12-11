@@ -53,6 +53,13 @@ struct GalleryTests {
         #expect(RoomRowData.preview(for: content) == "Sent 2 attachments")
     }
 
+    @Test func textRoomPreviewUsesFormattedBodyAsPlainText() {
+        let content = MessageContent(
+            body: "fallback",
+            formattedBody: "<p><strong>Formatted</strong> preview</p>")
+        #expect(RoomRowData.preview(for: content) == "Formatted preview")
+    }
+
     @Test func deckPositionsAreRelativeToTheTopCard() {
         var deck = GalleryDeck()
         #expect(deck.drawOrder(count: 5) == [2, 1, 0])

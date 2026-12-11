@@ -20,6 +20,11 @@ import SwiftData
 
 /// Owns the active normalized store and coalesces room-index rebuilds.
 /// Observable room snapshots are published by `RelayClient`, not retained here.
+enum RoomIndexInvalidation: Sendable {
+    case rooms(Set<RoomId>)
+    case full
+}
+
 @MainActor
 final class RelayRoomStore {
     private(set) var container: ModelContainer?
@@ -29,12 +34,16 @@ final class RelayRoomStore {
     private var timelinePayloadReader: TimelinePayloadReader?
     private var roomIndex: RoomIndexBuilder?
     private var rebuildTask: Task<Void, Never>?
-    private var rebuildRequested = false
+    private var changeTask: Task<Void, Never>?
+    private var pendingRoomIds: Set<RoomId> = []
+    private var pendingFullRefresh = false
     private var rebuildGeneration = UUID()
 
     /// Wire the writer into the SDK before the first sync can deliver deltas.
     func open(
-        for client: MatrixClient, isCurrent: @escaping @MainActor () -> Bool
+        for client: MatrixClient,
+        onChange: @escaping @MainActor (MatrixStoreChangeSet) -> Void,
+        isCurrent: @escaping @MainActor () -> Bool
     ) async -> Bool {
         guard let userId = client.userId,
               let file = MatrixStore.databaseURL(for: userId),
@@ -63,6 +72,7 @@ final class RelayRoomStore {
             accountData: client.accountData, roomCrypto: client.roomCrypto,
             writer: writer, reader: reader,
             localUser: userId, ownDeviceId: client.deviceId)
+        await startChangeMonitor(writer: writer, onChange: onChange)
         await client.addDeltaSink(writer)
         guard isCurrent() else { return false }
         client.setMarkerHealer(writer)
@@ -72,12 +82,29 @@ final class RelayRoomStore {
         return isCurrent()
     }
 
-    /// Cancel rebuilds without detaching the store (e.g. remote sign-out).
+    private func startChangeMonitor(
+        writer: MatrixStoreWriter,
+        onChange: @escaping @MainActor (MatrixStoreChangeSet) -> Void
+    ) async {
+        guard changeTask == nil else { return }
+        let stream = await writer.changes()
+        changeTask = Task { @MainActor [weak self] in
+            for await changes in stream {
+                guard !Task.isCancelled, self != nil else { return }
+                onChange(changes)
+            }
+        }
+    }
+
+    /// Cancel index work and its writer-change subscription without detaching the store.
     func stopRebuild() {
         rebuildGeneration = UUID()
         rebuildTask?.cancel()
         rebuildTask = nil
-        rebuildRequested = false
+        changeTask?.cancel()
+        changeTask = nil
+        pendingRoomIds = []
+        pendingFullRefresh = false
     }
 
     /// Discard the active store and its cached readers after the SDK detaches.
@@ -94,29 +121,52 @@ final class RelayRoomStore {
         reader = nil
     }
 
-    /// Publish each completed index snapshot. A mid-rebuild request runs
-    /// one more pass; an old task cannot publish after reset or logout.
+    /// Coalesce full and per-room invalidations while one snapshot update runs.
     @discardableResult
-    func scheduleRebuild(
+    func scheduleUpdate(
+        _ invalidation: RoomIndexInvalidation,
         onSnapshot: @escaping @MainActor (
             [RelayRoom], [RelayRoom], [RoomId: Set<RoomId>]
         ) -> Void
     ) -> Task<Void, Never> {
         guard roomIndex != nil else { return Task {} }
-        if let rebuildTask {
-            rebuildRequested = true
-            return rebuildTask
+        switch invalidation {
+        case .full:
+            pendingFullRefresh = true
+            pendingRoomIds = []
+        case .rooms(let roomIds):
+            guard !roomIds.isEmpty else { return rebuildTask ?? Task {} }
+            if !pendingFullRefresh { pendingRoomIds.formUnion(roomIds) }
         }
+        if let rebuildTask { return rebuildTask }
+
         let generation = rebuildGeneration
-        let task = Task {
-            repeat {
-                rebuildRequested = false
-                if let index = roomIndex {
-                    let result = await index.rebuild()
-                    guard !Task.isCancelled, rebuildGeneration == generation else { break }
-                    onSnapshot(result.joined, result.invited, result.spaceChildren)
+        let task = Task { @MainActor in
+            while !Task.isCancelled && (pendingFullRefresh || !pendingRoomIds.isEmpty) {
+                let fullRefresh = pendingFullRefresh
+                let roomIds = pendingRoomIds
+                pendingFullRefresh = false
+                pendingRoomIds = []
+                guard let index = roomIndex else { break }
+
+                let result: (
+                    joined: [RelayRoom], invited: [RelayRoom],
+                    spaceChildren: [RoomId: Set<RoomId>]
+                )
+                if fullRefresh {
+                    result = await index.rebuild()
+                } else {
+                    do {
+                        result = try await index.update(roomIds: roomIds)
+                    } catch {
+                        RelayLog.store.warning(
+                            "Incremental room-index update failed; rebuilding: \(error.localizedDescription, privacy: .private)")
+                        result = await index.rebuild()
+                    }
                 }
-            } while rebuildRequested && !Task.isCancelled
+                guard !Task.isCancelled, rebuildGeneration == generation else { break }
+                onSnapshot(result.joined, result.invited, result.spaceChildren)
+            }
             if rebuildGeneration == generation { rebuildTask = nil }
         }
         rebuildTask = task

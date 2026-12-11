@@ -31,6 +31,10 @@ private nonisolated let roomIndexSignposter = OSSignposter(
 actor RoomIndexBuilder {
     private var context: ModelContext
     private let localUser: UserId?
+    private var roomsById: [String: RelayRoom] = [:]
+    private var parentSpaceIdsByRoom: [String: Set<RoomId>] = [:]
+    private var cachedSpaceChildren: [RoomId: Set<RoomId>] = [:]
+    private var hasSnapshot = false
 
     init(container: ModelContainer, localUser: UserId?) {
         context = ModelContext(container)
@@ -51,30 +55,85 @@ actor RoomIndexBuilder {
         let allMembers = (try? context.fetch(FetchDescriptor<SDRoomMember>())) ?? []
         let membersByRoom = Dictionary(grouping: allMembers, by: \.roomId)
         let allEdges = (try? context.fetch(FetchDescriptor<SDRoomEdge>())) ?? []
-        let spaceChildren = Self.spaceChildrenByParent(rows: rooms, edges: allEdges)
-        var joined: [RelayRoom] = []
-        var invited: [RelayRoom] = []
-        joined.reserveCapacity(rooms.count)
+        cachedSpaceChildren = Self.spaceChildrenByParent(rows: rooms, edges: allEdges)
+        parentSpaceIdsByRoom = Self.parentSpaceIdsByRoom(in: allEdges)
+        roomsById = [:]
+        roomsById.reserveCapacity(rooms.count)
         for row in rooms {
             let room = Self.relayRoom(
                 row: row,
                 members: membersByRoom[row.roomId] ?? [],
-                parentSpaceIds: Set(SDRoomEdge.parents(of: row.roomId, in: allEdges).map {
-                    RoomId(unchecked: $0)
-                }),
-                newestEventId: newestEventId(roomId: row.roomId),
+                parentSpaceIds: parentSpaceIdsByRoom[row.roomId] ?? [],
+                newestEventId: try? newestEventId(roomId: row.roomId),
                 newestMessage: newestMessage(roomId: row.roomId),
                 localUser: localUser)
+            if room.membership == .join || room.membership == .invite {
+                roomsById[row.roomId] = room
+            }
+        }
+        roomIndexSignposter.endInterval(
+            "rebuildRoomIndex", state,
+            "rooms \(rooms.count), members \(allMembers.count), edges \(allEdges.count)")
+        hasSnapshot = true
+        return snapshot()
+    }
+
+    /// Refresh only rooms whose persisted projection changed.
+    func update(roomIds: Set<RoomId>) throws -> (
+        joined: [RelayRoom], invited: [RelayRoom],
+        spaceChildren: [RoomId: Set<RoomId>]
+    ) {
+        guard hasSnapshot else { return rebuild() }
+        let state = roomIndexSignposter.beginInterval(
+            "updateRoomIndex", id: roomIndexSignposter.makeSignpostID())
+        var memberCount = 0
+        defer {
+            roomIndexSignposter.endInterval(
+                "updateRoomIndex", state,
+                "rooms \(roomIds.count), members \(memberCount)")
+        }
+        for roomId in roomIds {
+            let id = roomId.value
+            guard let row = try context.fetch(FetchDescriptor<SDRoom>(
+                predicate: #Predicate { $0.roomId == id }
+            )).first else {
+                roomsById[id] = nil
+                continue
+            }
+            let members = try context.fetch(SDRoomMember.membersDescriptor(roomId: id))
+            memberCount += members.count
+            let room = Self.relayRoom(
+                row: row,
+                members: members,
+                parentSpaceIds: parentSpaceIdsByRoom[id] ?? [],
+                newestEventId: try newestEventId(roomId: id),
+                newestMessage: newestMessage(roomId: id),
+                localUser: localUser)
+            if room.membership == .join || room.membership == .invite {
+                roomsById[id] = room
+            } else {
+                roomsById[id] = nil
+            }
+        }
+        return snapshot()
+    }
+
+    private func snapshot() -> (
+        joined: [RelayRoom], invited: [RelayRoom],
+        spaceChildren: [RoomId: Set<RoomId>]
+    ) {
+        var joined: [RelayRoom] = []
+        var invited: [RelayRoom] = []
+        joined.reserveCapacity(roomsById.count)
+        invited.reserveCapacity(roomsById.count)
+        for room in roomsById.values {
             if room.membership == .invite {
                 invited.append(room)
             } else if room.membership == .join {
                 joined.append(room)
             }
         }
-        roomIndexSignposter.endInterval(
-            "rebuildRoomIndex", state,
-            "rooms \(rooms.count), members \(allMembers.count), edges \(allEdges.count)")
-        return (joined, invited, spaceChildren)
+        return (joined, invited, cachedSpaceChildren)
     }
 
     /// Map one stored room and its related members to a presentation snapshot.
@@ -218,17 +277,16 @@ actor RoomIndexBuilder {
     static func spaceChildrenByParent(
         rows: [SDRoom], edges: [SDRoomEdge]
     ) -> [RoomId: Set<RoomId>] {
-        var owners = Set(rows.map(\.roomId))
-        for edge in edges {
-            owners.insert(edge.ownerRoomId)
-            owners.insert(edge.peerRoomId)
-        }
         var children: [RoomId: Set<RoomId>] = [:]
-        for owner in owners {
-            let ids = SDRoomEdge.children(of: owner, in: edges)
-                .map { RoomId(unchecked: $0) }
-            if !ids.isEmpty {
-                children[RoomId(unchecked: owner)] = Set(ids)
+        for edge in edges {
+            let owner = RoomId(unchecked: edge.ownerRoomId)
+            let peer = RoomId(unchecked: edge.peerRoomId)
+            if edge.kind == SDEdgeKind.child.rawValue {
+                children[owner, default: []].insert(peer)
+            } else if edge.kind == SDEdgeKind.parent.rawValue
+                || edge.kind == SDEdgeKind.canonicalParent.rawValue
+            {
+                children[peer, default: []].insert(owner)
             }
         }
         for row in rows {
@@ -243,12 +301,30 @@ actor RoomIndexBuilder {
         return children
     }
 
+    private static func parentSpaceIdsByRoom(
+        in edges: [SDRoomEdge]
+    ) -> [String: Set<RoomId>] {
+        var parents: [String: Set<RoomId>] = [:]
+        for edge in edges {
+            if edge.kind == SDEdgeKind.child.rawValue {
+                parents[edge.peerRoomId, default: []]
+                    .insert(RoomId(unchecked: edge.ownerRoomId))
+            } else if edge.kind == SDEdgeKind.parent.rawValue
+                || edge.kind == SDEdgeKind.canonicalParent.rawValue
+            {
+                parents[edge.ownerRoomId, default: []]
+                    .insert(RoomId(unchecked: edge.peerRoomId))
+            }
+        }
+        return parents
+    }
+
     // MARK: - Private
 
     /// Newest stored event rows for a room, newest first (bounded).
     private func newestRows(
         roomId: String, messageLikeOnly: Bool, limit: Int
-    ) -> [SDRoomEvent] {
+    ) throws -> [SDRoomEvent] {
         let id = roomId
         var descriptor: FetchDescriptor<SDRoomEvent>
         if messageLikeOnly {
@@ -267,12 +343,12 @@ actor RoomIndexBuilder {
                 ])
         }
         descriptor.fetchLimit = limit
-        return (try? context.fetch(descriptor)) ?? []
+        return try context.fetch(descriptor)
     }
 
     /// Newest stored event ID for optimistic-read checks.
-    private func newestEventId(roomId: String) -> String? {
-        newestRows(roomId: roomId, messageLikeOnly: false, limit: 1).first?.eventId
+    private func newestEventId(roomId: String) throws -> String? {
+        try newestRows(roomId: roomId, messageLikeOnly: false, limit: 1).first?.eventId
     }
 
     /// The local user's stored reaction event for a target+key, if any.
@@ -296,7 +372,7 @@ actor RoomIndexBuilder {
     /// window of trailing rows to the last non-redacted one instead.
     private func newestMessage(roomId: String) -> MessageEvent? {
         let decoder = JSONDecoder()
-        for row in newestRows(roomId: roomId, messageLikeOnly: true, limit: 30) {
+        for row in (try? newestRows(roomId: roomId, messageLikeOnly: true, limit: 30)) ?? [] {
             if let event = row.messageEvent(decoder: decoder), !event.isRedacted {
                 return event
             }

@@ -40,6 +40,13 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
     var isPendingJoin: Bool = false
     var isLeaving: Bool = false
 
+    private struct PreviewKey: Hashable {
+        let body: String
+        let formattedBody: String
+    }
+
+    private static let formattedPreviewCache = ParseCache<PreviewKey, String>(capacity: 256)
+
     /// Unread activity that specifically needs attention: a mention, `@room`
     /// ping, or keyword highlight, or any notification in a DM.
     var needsAttention: Bool {
@@ -113,13 +120,16 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
     /// Prefers the HTML `formatted_body`, parsed to plain text, since some
     /// clients leave markup unstripped in the plain-text `body` fallback.
     private static func previewText(body: String, formattedBody: String?) -> String {
-        if let formattedBody,
-           let parsed = NSAttributedString(matrixHTML: formattedBody)?.plainTextReplacingEmoticons {
+        guard let formattedBody else { return body.strippingInlineMarkdown }
+        let key = PreviewKey(body: body, formattedBody: formattedBody)
+        return formattedPreviewCache.value(forKey: key) {
+            guard let parsed = NSAttributedString(matrixHTML: formattedBody)?.plainTextReplacingEmoticons else {
+                return body.strippingInlineMarkdown
+            }
             return parsed
                 .replacing("\u{FFFC}", with: "")
                 .collapsingWhitespaceToSingleLine
         }
-        return body.strippingInlineMarkdown
     }
 }
 
