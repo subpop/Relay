@@ -69,15 +69,6 @@ struct RoomListRow: View {
                     .frame(width: 60, height: 60)
             } else {
                 AvatarView(name: room.name, mxcURL: room.avatarURL, size: 60)
-                    .overlay {
-                        if room.isLeaving {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(width: 60, height: 60)
-                                .background(.ultraThinMaterial, in: .circle)
-                                .accessibilityLabel("Leaving \(room.name)")
-                        }
-                    }
                     .badge(at: .topTrailing) {
                         avatarStatusBadge
                     }
@@ -96,14 +87,6 @@ struct RoomListRow: View {
                     .frame(width: 48, height: 48)
             } else {
                 AvatarView(name: room.name, mxcURL: room.avatarURL, size: 48)
-                    .overlay {
-                        if room.isLeaving {
-                            ProgressView()
-                                .frame(width: 48, height: 48)
-                                .background(.ultraThinMaterial, in: .circle)
-                                .accessibilityLabel("Leaving \(room.name)")
-                        }
-                    }
                     .badge(at: .topTrailing) {
                         avatarStatusBadge
                     }
@@ -127,12 +110,7 @@ struct RoomListRow: View {
                 }
 
                 HStack {
-                    if room.isLeaving {
-                        Text("Leaving…")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if let msg = room.lastMessage {
+                    if let msg = room.lastMessage {
                         let author = RoomListRow.formatAuthor(room.lastMessageAuthor)
                         Text(author + AttributedString(msg))
                             .font(.subheadline)
@@ -318,17 +296,6 @@ extension AttributedString {
         lastMessageAuthor: "Alice",
         lastMessageTimestamp: .now.addingTimeInterval(-7200),
         isDirect: true
-    ))
-    .environment(PreviewFixtures.previewClient())
-    .frame(width: 300)
-}
-
-#Preview("Leaving") {
-    RoomListRow(room: RoomRowData(
-        roomId: "!leaving:example.com",
-        name: "Leaving Room",
-        lastMessage: "This preview is replaced while leaving",
-        isLeaving: true
     ))
     .environment(PreviewFixtures.previewClient())
     .frame(width: 300)

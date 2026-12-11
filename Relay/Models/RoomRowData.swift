@@ -38,7 +38,6 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
     var isSpace: Bool = false
     var isArchived: Bool = false
     var isPendingJoin: Bool = false
-    var isLeaving: Bool = false
 
     private struct PreviewKey: Hashable {
         let body: String
@@ -79,8 +78,7 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
             isFavourite: room.isFavourite,
             isSpace: room.isSpace,
             isArchived: room.successorRoomId != nil,
-            isPendingJoin: room.isPendingJoin,
-            isLeaving: client?.leavingRoomIds.contains(room.roomId.value) ?? false)
+            isPendingJoin: room.isPendingJoin)
     }
 
     /// Room-list preview for the newest event: message bodies via msgtype,

@@ -268,8 +268,8 @@ final class RelayClient {
     /// per-render network calls.
     var notificationModeCache: [String: MatrixKit.RoomNotificationMode] = [:]
 
-    /// Room IDs whose leave requests are still in flight.
-    private(set) var leavingRoomIds: Set<String> = []
+    /// Optimistically hidden room IDs awaiting a left sync delta and index update.
+    private var pendingRoomLeaves = PendingRoomLeaves()
 
     /// Set when the homeserver rejects our access token (`M_UNKNOWN_TOKEN`),
     /// meaning the session was signed out remotely (e.g. from the
@@ -281,14 +281,20 @@ final class RelayClient {
     /// Cached highlight keywords from push rules (fed to timelines).
     var notificationKeywords: [String] = []
 
-    /// Joined rooms, including accepted joins not yet present in sync storage.
+    /// Joined rooms, including accepted joins not yet present in sync storage,
+    /// with pending leaves hidden until their leave sync is stored.
     var rooms: [RelayRoom] {
-        guard !pendingJoinedRooms.isEmpty else { return cachedRooms }
-        let cachedRoomIds = Set(cachedRooms.map(\.id))
-        let pendingOnly = pendingJoinedRooms.values.filter {
-            !cachedRoomIds.contains($0.id)
+        let joinedRooms: [RelayRoom]
+        if pendingJoinedRooms.isEmpty {
+            joinedRooms = cachedRooms
+        } else {
+            let cachedRoomIds = Set(cachedRooms.map(\.id))
+            let pendingOnly = pendingJoinedRooms.values.filter {
+                !cachedRoomIds.contains($0.id)
+            }
+            joinedRooms = Array(pendingOnly) + cachedRooms.map(mergedPendingJoin)
         }
-        return Array(pendingOnly) + cachedRooms.map(mergedPendingJoin)
+        return joinedRooms.filter { !pendingRoomLeaves.contains($0.id) }
     }
 
     /// Joined top-level spaces for the space rail.
@@ -610,7 +616,7 @@ final class RelayClient {
         recentActivity = []
         sessionStartedAt = nil
         notificationModeCache = [:]
-        leavingRoomIds = []
+        pendingRoomLeaves.reset()
         notificationKeywords = []
         cachedRooms = []
         pendingJoinedRooms = [:]
@@ -793,12 +799,19 @@ final class RelayClient {
         try await client.rooms.leave(RoomId(unchecked: roomId))
     }
 
-    /// Leave a room.
+    /// Leave a room, hiding it until the corresponding leave is stored by sync.
     func leaveRoom(id: String) async throws {
-        guard let client else { return }
-        leavingRoomIds.insert(id)
-        defer { leavingRoomIds.remove(id) }
-        try await client.rooms.leave(RoomId(unchecked: id))
+        guard let client, !pendingRoomLeaves.contains(id) else { return }
+        pendingRoomLeaves.begin(id)
+        do {
+            try await client.rooms.leave(RoomId(unchecked: id))
+        } catch {
+            if self.client === client {
+                pendingRoomLeaves.requestFailed(id)
+            }
+            throw error
+        }
+        guard self.client === client else { return }
         pendingJoinedRooms[id] = nil
         syncJoinedRoomIds.remove(id)
         pendingJoinedRoomHistoryBackfills.remove(id)
@@ -1875,6 +1888,7 @@ final class RelayClient {
         avatarURL: MXCURI? = nil, canonicalAlias: String? = nil,
         isSpace: Bool = false
     ) {
+        pendingRoomLeaves.cancel(roomId.value)
         guard !cachedRooms.contains(where: { $0.roomId == roomId }) else { return }
         var room = RelayRoom(
             roomId: roomId,
@@ -2875,7 +2889,9 @@ final class RelayClient {
         for roomId in delta.left.keys {
             pendingJoinedRooms[roomId.value] = nil
             syncJoinedRoomIds.remove(roomId.value)
+            pendingRoomLeaves.observeSyncLeft(roomId.value)
         }
+        pendingRoomLeaves.reconcile(joinedRoomIds: Set(cachedRooms.map(\.id)))
         await updateTyping(from: delta)
         guard let client, let myId = client.userId else { return }
         logMembershipTransitions(delta)
@@ -3193,6 +3209,7 @@ final class RelayClient {
             cachedRooms = joined.sorted {
                 Self.latestTimestamp(of: $0) > Self.latestTimestamp(of: $1)
             }
+            pendingRoomLeaves.reconcile(joinedRoomIds: joinedRoomIds)
             cachedInvitedRooms = invited.sorted { $0.displayName < $1.displayName }
             spaceChildIds = children
         }
@@ -3366,6 +3383,7 @@ final class RelayClient {
         guard self.client === client else { return }
         imagePackRefreshedRooms = []
         cachedRooms = []
+        pendingRoomLeaves.reset()
         pendingJoinedRooms = [:]
         syncJoinedRoomIds = []
         cachedInvitedRooms = []
