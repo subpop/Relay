@@ -41,17 +41,21 @@ struct ImageMessageView: View {
     /// Side length for a square gallery tile; nil renders at the media's own size.
     var tileSize: CGFloat? = nil
 
+    /// Other images to include when this image belongs to a gallery.
+    var galleryDownloads: [MediaFileHelper.Download]? = nil
+
     /// Whether the image is a sticker: shown whole, with its description as a
     /// tooltip, and without the zoom, download, and caption affordances.
     var isSticker = false
 
     init(
         item: MediaItem, uploadProgress: Double? = nil, tileSize: CGFloat? = nil,
-        isSticker: Bool = false
+        galleryDownloads: [MediaFileHelper.Download]? = nil, isSticker: Bool = false
     ) {
         self.item = item
         self.uploadProgress = uploadProgress
         self.tileSize = tileSize
+        self.galleryDownloads = galleryDownloads
         self.isSticker = isSticker
     }
 
@@ -61,6 +65,7 @@ struct ImageMessageView: View {
     @State private var isLoading = true
     @State private var isHovering = false
     @State private var quickLookURL: URL?
+    @State private var quickLookURLs: [URL] = []
     @State private var isLoadingFullImage = false
     @State private var isRevealed = false
     /// Why the full-size image couldn't be loaded, set when QuickLook fell
@@ -211,7 +216,7 @@ struct ImageMessageView: View {
                     .overlay { ProgressView() }
             }
         }
-        .quickLookPreview($quickLookURL)
+        .quickLookPreview($quickLookURL, in: quickLookURLs)
         .help(isSticker ? item.fallbackName : "")
         .onHover { isHovering = $0 }
         .animation(.easeInOut(duration: 0.15), value: isHovering)
@@ -261,6 +266,30 @@ struct ImageMessageView: View {
         isLoadingFullImage = true
         defer { isLoadingFullImage = false }
 
+        if let galleryDownloads {
+            var urls: [URL] = []
+            var selectedURL: URL?
+            for galleryDownload in galleryDownloads {
+                guard let url = try? await MediaFileHelper.downloadToTemporaryFile(
+                    download: galleryDownload, client: client
+                ) else { continue }
+                urls.append(url)
+                if galleryDownload == download {
+                    selectedURL = url
+                }
+            }
+
+            if let selectedURL {
+                // Resign first responder so QLPreviewPanel can find the
+                // SwiftUI .quickLookPreview handler in the responder chain.
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                quickLookURLs = urls
+                quickLookURL = selectedURL
+                fullSizeError = nil
+                return
+            }
+        }
+
         do {
             let url = try await MediaFileHelper.downloadToTemporaryFile(
                 download: download, client: client
@@ -270,12 +299,14 @@ struct ImageMessageView: View {
             // Without this, an active ComposeInputTextView keeps the
             // panel from locating its data source.
             NSApp.keyWindow?.makeFirstResponder(nil)
+            quickLookURLs = [url]
             quickLookURL = url
             fullSizeError = nil
         } catch {
             // Present the thumbnail we already have rather than an alert.
             if let image, let url = try? MediaFileHelper.writeThumbnailToTemporaryFile(image, for: download) {
                 NSApp.keyWindow?.makeFirstResponder(nil)
+                quickLookURLs = [url]
                 quickLookURL = url
                 fullSizeError = error.localizedDescription
             } else {

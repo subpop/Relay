@@ -189,7 +189,14 @@ struct GalleryMessageView: View {
         if item.itemtype == .video {
             VideoMessageView(item: mediaItem, tileSize: Self.cardSize)
         } else {
-            ImageMessageView(item: mediaItem, tileSize: Self.cardSize)
+            let imageDownloads = visualItems
+                .filter { $0.itemtype == .image }
+                .compactMap { MediaItem(galleryItem: $0).download }
+            ImageMessageView(
+                item: mediaItem,
+                tileSize: Self.cardSize,
+                galleryDownloads: imageDownloads
+            )
         }
     }
 
