@@ -15,10 +15,9 @@
 import MatrixKit
 import QuickLook
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Renders an image attachment with thumbnail loading, tap-to-reveal for hidden media,
-/// click-to-zoom QuickLook preview, and a download/save button on hover.
+/// click selection, and double-click QuickLook preview.
 struct ImageMessageView: View {
     @Environment(RelayClient.self) private var client
     @Environment(\.mediaAutoReveal) private var autoReveal
@@ -44,19 +43,24 @@ struct ImageMessageView: View {
     /// Other images to include when this image belongs to a gallery.
     var galleryDownloads: [MediaFileHelper.Download]? = nil
 
+    /// Overrides the default QuickLook action, used by gallery grid items.
+    var onQuickLook: (() -> Void)? = nil
+
     /// Whether the image is a sticker: shown whole, with its description as a
-    /// tooltip, and without the zoom, download, and caption affordances.
+    /// tooltip, and without QuickLook, selection, or caption affordances.
     var isSticker = false
 
     init(
         item: MediaItem, uploadProgress: Double? = nil, tileSize: CGFloat? = nil,
-        galleryDownloads: [MediaFileHelper.Download]? = nil, isSticker: Bool = false
+        galleryDownloads: [MediaFileHelper.Download]? = nil, isSticker: Bool = false,
+        onQuickLook: (() -> Void)? = nil
     ) {
         self.item = item
         self.uploadProgress = uploadProgress
         self.tileSize = tileSize
         self.galleryDownloads = galleryDownloads
         self.isSticker = isSticker
+        self.onQuickLook = onQuickLook
     }
 
     @State private var image: NSImage?
@@ -64,6 +68,7 @@ struct ImageMessageView: View {
     @State private var animatedFrames: AnimatedImageFrames?
     @State private var isLoading = true
     @State private var isHovering = false
+    @State private var isSelected = false
     @State private var quickLookURL: URL?
     @State private var quickLookURLs: [URL] = []
     @State private var isLoadingFullImage = false
@@ -105,6 +110,42 @@ struct ImageMessageView: View {
     }
 
     private var shouldShow: Bool { autoReveal || isRevealed }
+
+    private var imageInteractionGesture: some Gesture {
+        TapGesture(count: 2)
+            .onEnded { handleDoubleClick() }
+            .exclusively(before: TapGesture().onEnded { handleSingleClick() })
+    }
+
+    private func handleSingleClick() {
+        guard shouldShow else {
+            isRevealed = true
+            return
+        }
+        guard !isSticker else { return }
+
+        if let onQuickLook {
+            onQuickLook()
+        } else if tileSize == nil {
+            isSelected.toggle()
+        } else {
+            Task { await openQuickLook() }
+        }
+    }
+
+    private func handleDoubleClick() {
+        guard shouldShow else {
+            isRevealed = true
+            return
+        }
+        guard !isSticker else { return }
+
+        if let onQuickLook {
+            onQuickLook()
+        } else {
+            Task { await openQuickLook() }
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -152,24 +193,13 @@ struct ImageMessageView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .onTapGesture { isRevealed = true }
             }
         }
         .overlay {
-            if shouldShow, !isSticker, !isGIF, animatedFrames == nil, image != nil {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 48, weight: .semibold))
-                    .foregroundStyle(.ultraThinMaterial)
-                    .shadow(radius: 2)
-                    .opacity(isHovering ? 0.8 : 0)
-                    .scaleEffect(isHovering ? 1.25 : 0.85)
-            }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if shouldShow, !isSticker, image != nil {
-                downloadButton
-                    .padding(8)
-                    .opacity(isHovering ? 1 : 0)
+            if shouldShow, !isSticker, tileSize == nil, isSelected {
+                Rectangle()
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.3))
+                    .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .topLeading) {
@@ -195,11 +225,7 @@ struct ImageMessageView: View {
                     .padding(8)
             }
         }
-        .onTapGesture {
-            if shouldShow, !isSticker {
-                Task { await openQuickLook() }
-            }
-        }
+        .gesture(imageInteractionGesture)
         .overlay(alignment: .bottom) {
             if let uploadProgress {
                 ProgressView(value: uploadProgress)
@@ -246,19 +272,6 @@ struct ImageMessageView: View {
             }
             isLoading = false
         }
-    }
-
-    private var downloadButton: some View {
-        Button {
-            Task { await saveImage() }
-        } label: {
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.title2)
-                .symbolRenderingMode(.palette)
-                .foregroundStyle(.white, .black.opacity(0.5))
-                .shadow(radius: 2)
-        }
-        .buttonStyle(.plain)
     }
 
     private func openQuickLook() async {
@@ -312,18 +325,6 @@ struct ImageMessageView: View {
             } else {
                 errorReporter.report(.mediaPreviewFailed(filename: download.filename, reason: error.localizedDescription))
             }
-        }
-    }
-
-    private func saveImage() async {
-        guard let download else { return }
-        do {
-            try await MediaFileHelper.saveToFile(
-                download: download, client: client,
-                contentTypes: [.image]
-            )
-        } catch {
-            errorReporter.report(.mediaSaveFailed(filename: download.filename, reason: error.localizedDescription))
         }
     }
 }

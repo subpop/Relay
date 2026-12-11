@@ -85,6 +85,11 @@ struct MessageView: View {
         showSenderName && !isOutgoing
     }
 
+    private var canSaveImage: Bool {
+        guard case .image = message.kind else { return false }
+        return message.mediaDownload != nil
+    }
+
     /// Whether reaction badges overlap the top edge, requiring extra top
     /// padding to avoid covering the content above. The padding goes directly
     /// above the bubble, or above the sender name when one is shown so the
@@ -226,24 +231,38 @@ struct MessageView: View {
 
     // MARK: - Swipe Action Bar
 
-    /// Reply button revealed behind the bubble during a swipe-to-reply gesture.
-    /// Placed as an overlay on `MessageBubbleContent` so the arrow aligns with
+    /// Reply and save actions revealed behind the bubble during a swipe.
+    /// Placed as an overlay on `MessageBubbleContent` so the icons align with
     /// the bubble's actual leading edge regardless of message width.
     @ViewBuilder
     private var swipeActionBar: some View {
-        if actions.permissions?.canSendMessages ?? true {
+        let canReply = actions.permissions?.canSendMessages ?? true
+        if canReply || canSaveImage {
             let longSwipeProgress = max(0, min((swipeOffset - 100) / 20, 1.0))
             let replyScale = 1.0 + longSwipeProgress * 0.8
 
-            Button("Reply", systemImage: "arrowshape.turn.up.left.fill") {
-                actions.reply(message)
+            HStack(spacing: 12) {
+                if canReply {
+                    Button("Reply", systemImage: "arrowshape.turn.up.left.fill") {
+                        actions.reply(message)
+                    }
+                    .labelStyle(.iconOnly)
+                    .scaleEffect(replyScale)
+                    .foregroundStyle(longSwipeProgress > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    .allowsHitTesting(swipeIsLocked)
+                }
+
+                if canSaveImage {
+                    Button("Save image", systemImage: "square.and.arrow.down") {
+                        actions.contextAction(.saveMedia(message))
+                    }
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(.secondary)
+                    .allowsHitTesting(swipeIsLocked)
+                }
             }
-            .labelStyle(.iconOnly)
-            .scaleEffect(replyScale)
             .font(.title3)
-            .foregroundStyle(longSwipeProgress > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
             .buttonStyle(.plain)
-            .allowsHitTesting(swipeIsLocked)
         }
     }
 }
