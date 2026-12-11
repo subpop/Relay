@@ -811,18 +811,21 @@ struct TimelineView: View {
             compose.editingMessage = message
             compose.text = message.body
         case .saveMedia(let message):
-            guard let download = message.mediaDownload else { break }
-            Task {
-                do {
-                    try await MediaFileHelper.saveToFile(
-                        download: download, client: client,
-                        contentTypes: Self.contentTypes(for: message)
-                    )
-                } catch {
-                    errorReporter.report(.mediaSaveFailed(
-                        filename: download.filename,
-                        reason: error.localizedDescription
-                    ))
+            if case .gallery(_, let items) = message.kind {
+                Task { await saveGalleryItems(items) }
+            } else if let download = message.mediaDownload {
+                Task {
+                    do {
+                        try await MediaFileHelper.saveToFile(
+                            download: download, client: client,
+                            contentTypes: Self.contentTypes(for: message)
+                        )
+                    } catch {
+                        errorReporter.report(.mediaSaveFailed(
+                            filename: download.filename,
+                            reason: error.localizedDescription
+                        ))
+                    }
                 }
             }
         case .delete(let message):
@@ -834,6 +837,43 @@ struct TimelineView: View {
                 json: client.storedEventJSON(eventId: message.eventId)
                     ?? "Event not found in the local store.")
         #endif
+        }
+    }
+
+    private func saveGalleryItems(_ items: [GalleryItem]) async {
+        let downloads = items
+            .filter { $0.itemtype == .image || $0.itemtype == .video }
+            .compactMap { MediaItem(galleryItem: $0).download }
+        guard !downloads.isEmpty else { return }
+
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Save"
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+
+        let hasAccess = directory.startAccessingSecurityScopedResource()
+        defer {
+            if hasAccess {
+                directory.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        for download in downloads {
+            do {
+                guard let data = await MediaFileHelper.fetch(download: download, client: client) else {
+                    throw MediaFileHelper.MediaFileError.downloadFailed
+                }
+                let destination = MediaFileHelper.uniqueDestinationURL(
+                    filename: download.filename, in: directory)
+                try data.write(to: destination, options: .withoutOverwriting)
+            } catch {
+                errorReporter.report(.mediaSaveFailed(
+                    filename: download.filename,
+                    reason: error.localizedDescription
+                ))
+            }
         }
     }
 

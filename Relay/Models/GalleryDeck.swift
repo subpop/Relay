@@ -66,6 +66,11 @@ struct GalleryDeck: Equatable {
         top = (top % count + count - 1) % count
     }
 
+    mutating func select(_ index: Int, count: Int) {
+        guard count > 0 else { return }
+        top = ((index % count) + count) % count
+    }
+
     // MARK: - Fan Geometry
 
     /// Rotation of a card in degrees: cards behind the top one fan out

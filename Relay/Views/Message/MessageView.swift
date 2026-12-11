@@ -85,9 +85,23 @@ struct MessageView: View {
         showSenderName && !isOutgoing
     }
 
-    private var canSaveImage: Bool {
-        guard case .image = message.kind else { return false }
-        return message.mediaDownload != nil
+    private var canSaveMedia: Bool {
+        switch message.kind {
+        case .image:
+            return message.mediaDownload != nil
+        case .gallery(_, let items):
+            return items.contains {
+                ($0.itemtype == .image || $0.itemtype == .video)
+                    && MediaItem(galleryItem: $0).download != nil
+            }
+        default:
+            return false
+        }
+    }
+
+    private var saveMediaLabel: String {
+        if case .gallery = message.kind { return "Save gallery" }
+        return "Save image"
     }
 
     /// Whether reaction badges overlap the top edge, requiring extra top
@@ -237,7 +251,7 @@ struct MessageView: View {
     @ViewBuilder
     private var swipeActionBar: some View {
         let canReply = actions.permissions?.canSendMessages ?? true
-        if canReply || canSaveImage {
+        if canReply || canSaveMedia {
             let longSwipeProgress = max(0, min((swipeOffset - 100) / 20, 1.0))
             let replyScale = 1.0 + longSwipeProgress * 0.8
 
@@ -252,8 +266,8 @@ struct MessageView: View {
                     .allowsHitTesting(swipeIsLocked)
                 }
 
-                if canSaveImage {
-                    Button("Save image", systemImage: "square.and.arrow.down") {
+                if canSaveMedia {
+                    Button(saveMediaLabel, systemImage: "square.and.arrow.down") {
                         actions.contextAction(.saveMedia(message))
                     }
                     .labelStyle(.iconOnly)

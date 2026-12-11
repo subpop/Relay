@@ -43,7 +43,13 @@ struct ImageMessageView: View {
     /// Other images to include when this image belongs to a gallery.
     var galleryDownloads: [MediaFileHelper.Download]? = nil
 
-    /// Overrides the default QuickLook action, used by gallery grid items.
+    /// Selection state supplied by a gallery, or nil to manage it locally.
+    var isSelected: Bool? = nil
+
+    /// Selects the image when it belongs to a gallery.
+    var onSelect: (() -> Void)? = nil
+
+    /// Overrides the default QuickLook action, used by gallery items.
     var onQuickLook: (() -> Void)? = nil
 
     /// Whether the image is a sticker: shown whole, with its description as a
@@ -53,6 +59,7 @@ struct ImageMessageView: View {
     init(
         item: MediaItem, uploadProgress: Double? = nil, tileSize: CGFloat? = nil,
         galleryDownloads: [MediaFileHelper.Download]? = nil, isSticker: Bool = false,
+        isSelected: Bool? = nil, onSelect: (() -> Void)? = nil,
         onQuickLook: (() -> Void)? = nil
     ) {
         self.item = item
@@ -60,6 +67,8 @@ struct ImageMessageView: View {
         self.tileSize = tileSize
         self.galleryDownloads = galleryDownloads
         self.isSticker = isSticker
+        self.isSelected = isSelected
+        self.onSelect = onSelect
         self.onQuickLook = onQuickLook
     }
 
@@ -68,7 +77,7 @@ struct ImageMessageView: View {
     @State private var animatedFrames: AnimatedImageFrames?
     @State private var isLoading = true
     @State private var isHovering = false
-    @State private var isSelected = false
+    @State private var isLocallySelected = false
     @State private var quickLookURL: URL?
     @State private var quickLookURLs: [URL] = []
     @State private var isLoadingFullImage = false
@@ -124,10 +133,12 @@ struct ImageMessageView: View {
         }
         guard !isSticker else { return }
 
-        if let onQuickLook {
-            onQuickLook()
+        if let onSelect {
+            onSelect()
         } else if tileSize == nil {
-            isSelected.toggle()
+            isLocallySelected.toggle()
+        } else if let onQuickLook {
+            onQuickLook()
         } else {
             Task { await openQuickLook() }
         }
@@ -196,7 +207,7 @@ struct ImageMessageView: View {
             }
         }
         .overlay {
-            if shouldShow, !isSticker, tileSize == nil, isSelected {
+            if shouldShow, !isSticker, isSelected ?? (tileSize == nil && isLocallySelected) {
                 Rectangle()
                     .fill(Color(nsColor: .controlBackgroundColor).opacity(0.3))
                     .allowsHitTesting(false)

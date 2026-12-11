@@ -150,6 +150,27 @@ enum MediaFileHelper {
         try data.write(to: url)
     }
 
+    /// Returns an unused destination URL, adding a numbered suffix when needed.
+    static func uniqueDestinationURL(filename: String, in directory: URL) -> URL {
+        let name = filename
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .last
+            .map(String.init) ?? ""
+        let safeName = name.isEmpty || name == "." || name == ".." ? "Attachment" : name
+        let file = URL(fileURLWithPath: safeName)
+        let base = file.deletingPathExtension().lastPathComponent
+        let ext = file.pathExtension
+        var candidate = directory.appending(path: safeName)
+        var suffix = 2
+
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            let numberedName = ext.isEmpty ? "\(base)-\(suffix)" : "\(base)-\(suffix).\(ext)"
+            candidate = directory.appending(path: numberedName)
+            suffix += 1
+        }
+        return candidate
+    }
+
     /// Fetch bytes, preferring the encrypted file dict when present.
     static func fetch(download: Download, client: RelayClient) async -> Data? {
         await client.mediaBytes(download)

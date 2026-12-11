@@ -33,10 +33,27 @@ struct VideoMessageView: View {
     /// Side length for a square gallery tile; nil renders at the media's own size.
     var tileSize: CGFloat? = nil
 
-    init(item: MediaItem, uploadProgress: Double? = nil, tileSize: CGFloat? = nil) {
+    /// Selection state and action supplied by a gallery.
+    var isSelected = false
+    var onSelect: (() -> Void)? = nil
+
+    /// Overrides the default QuickLook action for gallery items.
+    var onQuickLook: (() -> Void)? = nil
+
+    init(
+        item: MediaItem,
+        uploadProgress: Double? = nil,
+        tileSize: CGFloat? = nil,
+        isSelected: Bool = false,
+        onSelect: (() -> Void)? = nil,
+        onQuickLook: (() -> Void)? = nil
+    ) {
         self.item = item
         self.uploadProgress = uploadProgress
         self.tileSize = tileSize
+        self.isSelected = isSelected
+        self.onSelect = onSelect
+        self.onQuickLook = onQuickLook
     }
 
     @State private var thumbnail: NSImage?
@@ -66,6 +83,38 @@ struct VideoMessageView: View {
     }
 
     private var shouldShow: Bool { autoReveal || isRevealed }
+
+    private var interactionGesture: some Gesture {
+        TapGesture(count: 2)
+            .onEnded { handleDoubleClick() }
+            .exclusively(before: TapGesture().onEnded { handleSingleClick() })
+    }
+
+    private func handleSingleClick() {
+        guard shouldShow else {
+            isRevealed = true
+            return
+        }
+        if let onSelect {
+            onSelect()
+        } else if let onQuickLook {
+            onQuickLook()
+        } else {
+            Task { await openQuickLook() }
+        }
+    }
+
+    private func handleDoubleClick() {
+        guard shouldShow else {
+            isRevealed = true
+            return
+        }
+        if let onQuickLook {
+            onQuickLook()
+        } else {
+            Task { await openQuickLook() }
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -100,7 +149,13 @@ struct VideoMessageView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .onTapGesture { isRevealed = true }
+            }
+        }
+        .overlay {
+            if shouldShow, isSelected {
+                Rectangle()
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.3))
+                    .allowsHitTesting(false)
             }
         }
         .overlay {
@@ -158,11 +213,7 @@ struct VideoMessageView: View {
                     .padding(8)
             }
         }
-        .onTapGesture {
-            if shouldShow {
-                Task { await openQuickLook() }
-            }
-        }
+        .gesture(interactionGesture)
         .overlay(alignment: .bottom) {
             if let uploadProgress {
                 ProgressView(value: uploadProgress)

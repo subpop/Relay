@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import AppKit
 import MatrixKit
+import QuickLook
 import SwiftUI
 
 /// Renders a gallery message (MSC4274): images and videos as a slightly
-/// fanned stack of cards above the bubble that you drag to flip through,
-/// and a bubble below holding audio and file items as compact rows and the
-/// shared caption. The bubble sizes to its own content, not the deck's. Each item behaves like its single-item view
-/// (tap-to-reveal, QuickLook, download).
+/// fanned stack of cards that you drag to flip through, and a bubble below
+/// holding audio and file items as compact rows and the shared caption.
 struct GalleryMessageView: View {
+    @Environment(RelayClient.self) private var client
+    @Environment(\.errorReporter) private var errorReporter
     @AppStorage("appearance.coloredBubbles") private var coloredBubbles = false
 
     let message: ObservableTimelineEvent
@@ -36,6 +38,10 @@ struct GalleryMessageView: View {
     @State private var dragStartDeck: GalleryDeck?
     /// Horizontal displacement of the top card within the current flip.
     @State private var dragOffset: CGFloat = 0
+    @State private var selectedGalleryIndex: Int?
+    @State private var quickLookURL: URL?
+    @State private var quickLookURLs: [URL] = []
+    @State private var isLoadingQuickLook = false
 
     private static let cardSize: CGFloat = 220
     /// Room around the cards for the fan.
@@ -69,19 +75,60 @@ struct GalleryMessageView: View {
     var body: some View {
         VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 2) {
             if !visualItems.isEmpty {
-                VStack {
-                    cardStack
-                    if visualItems.count > 1 {
-                        stackControls
-                    }
-                }
-                .frame(width: Self.width)
+                cardStack
             }
 
             if !otherItems.isEmpty || visibleCaption != nil {
                 bubble
             }
         }
+        .quickLookPreview($quickLookURL, in: quickLookURLs)
+    }
+
+    private func selectGalleryItem(_ index: Int) {
+        guard visualItems.indices.contains(index) else { return }
+        withAnimation(.spring) {
+            deck.select(index, count: visualItems.count)
+            selectedGalleryIndex = selectedGalleryIndex == index ? nil : index
+        }
+    }
+
+    private func previewGalleryItem(_ index: Int) {
+        guard visualItems.indices.contains(index) else { return }
+        withAnimation(.spring) {
+            deck.select(index, count: visualItems.count)
+            selectedGalleryIndex = index
+        }
+        Task { await openQuickLook(for: index) }
+    }
+
+    private func openQuickLook(for selectedIndex: Int) async {
+        guard !isLoadingQuickLook, visualItems.indices.contains(selectedIndex) else { return }
+        isLoadingQuickLook = true
+        defer { isLoadingQuickLook = false }
+
+        var urls: [URL] = []
+        var selectedURL: URL?
+
+        for (index, item) in visualItems.enumerated() {
+            guard let download = MediaItem(galleryItem: item).download else { continue }
+            do {
+                let url = try await MediaFileHelper.downloadToTemporaryFile(
+                    download: download, client: client)
+                urls.append(url)
+                if index == selectedIndex {
+                    selectedURL = url
+                }
+            } catch {
+                errorReporter.report(
+                    .mediaPreviewFailed(filename: download.filename, reason: error.localizedDescription))
+            }
+        }
+
+        guard let selectedURL else { return }
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        quickLookURLs = urls
+        quickLookURL = selectedURL
     }
 
     // MARK: - Bubble
@@ -109,7 +156,7 @@ struct GalleryMessageView: View {
         let count = visualItems.count
         return ZStack {
             ForEach(deck.drawOrder(count: count), id: \.self) { index in
-                card(for: visualItems[index], position: deck.position(of: index, count: count))
+                card(for: visualItems[index], index: index, position: deck.position(of: index, count: count))
             }
         }
         .frame(width: Self.width, height: Self.cardSize + Self.fanMargin)
@@ -124,10 +171,16 @@ struct GalleryMessageView: View {
         }
     }
 
-    private func card(for item: GalleryItem, position: Int) -> some View {
+    private func card(for item: GalleryItem, index: Int, position: Int) -> some View {
         let isTop = position == 0
-        return tile(for: item)
-            // Opaque backing so cards behind don't show through placeholders.
+        return GalleryMediaTile(
+            item: item,
+            allItems: visualItems,
+            size: Self.cardSize,
+            isSelected: selectedGalleryIndex == index,
+            onSelect: { selectGalleryItem(index) },
+            onQuickLook: { previewGalleryItem(index) }
+        )
             .background(.background)
             .clipShape(.rect(cornerRadius: 12))
             .shadow(radius: 2)
@@ -142,8 +195,7 @@ struct GalleryMessageView: View {
 
     /// Flips through the deck as you drag: every `flipDistance` points
     /// moves one card, and the top card follows the remainder. Dragging
-    /// left flips forward, right flips back. Releasing snaps to the
-    /// nearest card.
+    /// left flips forward, right flips back. Releasing snaps to the nearest card.
     private func flipGesture(count: Int) -> some Gesture {
         DragGesture(minimumDistance: 8)
             .onChanged { value in
@@ -164,41 +216,7 @@ struct GalleryMessageView: View {
             }
     }
 
-    private var stackControls: some View {
-        HStack {
-            Button("Previous", systemImage: "chevron.left") {
-                withAnimation(.spring) { deck.retreat(count: visualItems.count) }
-            }
-            Text("\(deck.number(count: visualItems.count)) of \(visualItems.count)")
-                .font(.caption)
-                .monospacedDigit()
-            Button("Next", systemImage: "chevron.right") {
-                withAnimation(.spring) { deck.advance(count: visualItems.count) }
-            }
-        }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-    }
-
     // MARK: - Items
-
-    @ViewBuilder
-    private func tile(for item: GalleryItem) -> some View {
-        let mediaItem = MediaItem(galleryItem: item)
-        if item.itemtype == .video {
-            VideoMessageView(item: mediaItem, tileSize: Self.cardSize)
-        } else {
-            let imageDownloads = visualItems
-                .filter { $0.itemtype == .image }
-                .compactMap { MediaItem(galleryItem: $0).download }
-            ImageMessageView(
-                item: mediaItem,
-                tileSize: Self.cardSize,
-                galleryDownloads: imageDownloads
-            )
-        }
-    }
 
     @ViewBuilder
     private func row(for item: GalleryItem) -> some View {
@@ -209,6 +227,41 @@ struct GalleryMessageView: View {
         } else {
             FileMessageView(
                 item: mediaItem, senderID: message.sender.value, isOutgoing: isOutgoing)
+        }
+    }
+}
+
+/// Renders one visual item in the fanned gallery stack.
+private struct GalleryMediaTile: View {
+    let item: GalleryItem
+    let allItems: [GalleryItem]
+    let size: CGFloat
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onQuickLook: () -> Void
+
+    @ViewBuilder
+    var body: some View {
+        let mediaItem = MediaItem(galleryItem: item)
+        if item.itemtype == .video {
+            VideoMessageView(
+                item: mediaItem,
+                tileSize: size,
+                isSelected: isSelected,
+                onSelect: onSelect,
+                onQuickLook: onQuickLook
+            )
+        } else {
+            ImageMessageView(
+                item: mediaItem,
+                tileSize: size,
+                galleryDownloads: allItems
+                    .filter { $0.itemtype == .image }
+                    .compactMap { MediaItem(galleryItem: $0).download },
+                isSelected: isSelected,
+                onSelect: onSelect,
+                onQuickLook: onQuickLook
+            )
         }
     }
 }

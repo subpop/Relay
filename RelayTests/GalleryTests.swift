@@ -91,6 +91,35 @@ struct GalleryTests {
         #expect(GalleryDeck().drawOrder(count: 0) == [])
     }
 
+    @Test func deckCanSelectAGalleryItem() {
+        var deck = GalleryDeck()
+        deck.select(2, count: 4)
+        #expect(deck.number(count: 4) == 3)
+        deck.select(-1, count: 4)
+        #expect(deck.number(count: 4) == 4)
+        deck.select(3, count: 0)
+        #expect(deck.number(count: 0) == 0)
+    }
+
+    @Test func gallerySaveAddsSuffixForExistingFilenames() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let original = directory.appending(path: "photo.png")
+        try Data().write(to: original)
+        let second = MediaFileHelper.uniqueDestinationURL(filename: "photo.png", in: directory)
+        #expect(second.lastPathComponent == "photo-2.png")
+        try Data().write(to: second)
+
+        let third = MediaFileHelper.uniqueDestinationURL(filename: "photo.png", in: directory)
+        #expect(third.lastPathComponent == "photo-3.png")
+
+        let unsafeName = MediaFileHelper.uniqueDestinationURL(filename: "..", in: directory)
+        #expect(unsafeName.lastPathComponent == "Attachment")
+        #expect(unsafeName.deletingLastPathComponent().path == directory.path)
+    }
+
     @Test func galleryNeedsTheLabsOptionAndTwoAttachments() {
         #expect(
             ComposeViewModel.galleryCaption(text: "hi", attachmentCount: 2, galleriesEnabled: false)
