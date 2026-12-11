@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import AppKit
+import Synchronization
 import Testing
 
 @testable import Relay
@@ -74,14 +75,14 @@ struct MessageTextScaleTests {
         // At the ceiling, `scale` is already `maxScale`.
         #expect(MessageTextScale.scale == MessageTextScale.maxScale)
 
-        var notified = false
+        let notified = Mutex(false)
         let observer = NotificationCenter.default.addObserver(
             forName: MessageTextScale.didChangeNotification, object: nil, queue: nil
-        ) { _ in notified = true }
+        ) { _ in notified.withLock { $0 = true } }
         defer { NotificationCenter.default.removeObserver(observer) }
 
         MessageTextScale.increase() // Already at the ceiling: must be a no-op.
-        #expect(!notified, "Hitting the clamp again must not repost didChangeNotification (would needlessly churn the timeline).")
+        #expect(!notified.withLock { $0 }, "Hitting the clamp again must not repost didChangeNotification (would needlessly churn the timeline).")
     }
 
     @Test func baseFontSizeTracksScale() {
