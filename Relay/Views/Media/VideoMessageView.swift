@@ -13,13 +13,13 @@
 // limitations under the License.
 
 import AVFoundation
+import AVKit
 import MatrixKit
 import QuickLook
 import SwiftUI
-import UniformTypeIdentifiers
 
-/// Renders a video attachment with a thumbnail preview, play button overlay,
-/// download button, and QuickLook support on double-click.
+/// Renders a video attachment with a thumbnail preview, play and duration cues,
+/// click selection, and double-click QuickLook preview.
 struct VideoMessageView: View {
     @Environment(RelayClient.self) private var client
     @Environment(\.mediaAutoReveal) private var autoReveal
@@ -33,8 +33,8 @@ struct VideoMessageView: View {
     /// Side length for a square gallery tile; nil renders at the media's own size.
     var tileSize: CGFloat? = nil
 
-    /// Selection state and action supplied by a gallery.
-    var isSelected = false
+    /// Selection state supplied by a gallery, or nil to manage it locally.
+    var isSelected: Bool? = nil
     var onSelect: (() -> Void)? = nil
 
     /// Overrides the default QuickLook action for gallery items.
@@ -44,7 +44,7 @@ struct VideoMessageView: View {
         item: MediaItem,
         uploadProgress: Double? = nil,
         tileSize: CGFloat? = nil,
-        isSelected: Bool = false,
+        isSelected: Bool? = nil,
         onSelect: (() -> Void)? = nil,
         onQuickLook: (() -> Void)? = nil
     ) {
@@ -58,7 +58,9 @@ struct VideoMessageView: View {
 
     @State private var thumbnail: NSImage?
     @State private var isLoading = true
-    @State private var isHovering = false
+    @State private var isLocallySelected = false
+    @State private var player: AVPlayer?
+    @State private var isLoadingPlayback = false
     @State private var quickLookURL: URL?
     @State private var isLoadingMedia = false
     @State private var isRevealed = false
@@ -95,8 +97,11 @@ struct VideoMessageView: View {
             isRevealed = true
             return
         }
+        guard player == nil, !isLoadingPlayback else { return }
         if let onSelect {
             onSelect()
+        } else if tileSize == nil {
+            isLocallySelected.toggle()
         } else if let onQuickLook {
             onQuickLook()
         } else {
@@ -109,6 +114,7 @@ struct VideoMessageView: View {
             isRevealed = true
             return
         }
+        guard player == nil, !isLoadingPlayback else { return }
         if let onQuickLook {
             onQuickLook()
         } else {
@@ -119,12 +125,17 @@ struct VideoMessageView: View {
     var body: some View {
         ZStack {
             if shouldShow {
-                if let thumbnail {
+                if let player {
+                    VideoPlayer(player: player)
+                        .frame(width: displaySize.width, height: displaySize.height)
+                        .clipped()
+                } else if let thumbnail {
                     Image(nsImage: thumbnail)
                         .resizable()
                         .scaledToFill()
                         .frame(width: displaySize.width, height: displaySize.height)
                         .clipped()
+                        .gesture(interactionGesture)
                 } else {
                     Rectangle()
                         .fill(Color(.systemGray).opacity(0.15))
@@ -134,6 +145,7 @@ struct VideoMessageView: View {
                                 ProgressView()
                             }
                         }
+                        .gesture(interactionGesture)
                 }
             } else {
                 Rectangle()
@@ -149,45 +161,40 @@ struct VideoMessageView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .gesture(interactionGesture)
             }
         }
         .overlay {
-            if shouldShow, isSelected {
+            if shouldShow, isSelected ?? (tileSize == nil && isLocallySelected) {
                 Rectangle()
                     .fill(Color(nsColor: .controlBackgroundColor).opacity(0.3))
                     .allowsHitTesting(false)
             }
         }
         .overlay {
-            if shouldShow, !isLoadingMedia, thumbnail != nil {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 48, weight: .semibold))
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.ultraThinMaterial)
-                    .shadow(radius: 2)
-                    .opacity(isHovering ? 0.8 : 0)
-                    .scaleEffect(isHovering ? 1.25 : 0.85)
-                    .allowsHitTesting(false)
+            if shouldShow, player == nil, !isLoadingPlayback, thumbnail != nil {
+                Button(action: startPlayback) {
+                    Image(systemName: "play.fill")
+                        .font(.title3)
+                        .foregroundStyle(.primary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if shouldShow {
-                HStack(spacing: 4) {
-                    if let durationSeconds {
-                        Text(durationSeconds.formattedDuration)
-                            .font(.caption2)
-                            .fontWeight(.medium)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.black.opacity(0.5))
-                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    }
-                    if isHovering {
-                        downloadButton
-                    }
-                }
-                .padding(8)
+            if shouldShow, player == nil, let durationSeconds {
+                Text(durationSeconds.formattedDuration)
+                    .font(.caption2)
+                    .fontWeight(.medium)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.5))
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .padding(8)
             }
         }
         .overlay(alignment: .topLeading) {
@@ -213,7 +220,6 @@ struct VideoMessageView: View {
                     .padding(8)
             }
         }
-        .gesture(interactionGesture)
         .overlay(alignment: .bottom) {
             if let uploadProgress {
                 ProgressView(value: uploadProgress)
@@ -224,15 +230,13 @@ struct VideoMessageView: View {
             }
         }
         .overlay {
-            if isLoadingMedia {
+            if isLoadingMedia || isLoadingPlayback {
                 Rectangle()
                     .fill(.ultraThinMaterial)
                     .overlay { ProgressView() }
             }
         }
         .quickLookPreview($quickLookURL)
-        .onHover { isHovering = $0 }
-        .animation(.easeInOut(duration: 0.15), value: isHovering)
         .task(id: shouldShow ? download?.mxcURL : nil) {
             guard shouldShow, let download else { return }
             isLoading = true
@@ -268,17 +272,36 @@ struct VideoMessageView: View {
         }
     }
 
-    private var downloadButton: some View {
-        Button {
-            Task { await saveMedia() }
-        } label: {
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.title2)
-                .symbolRenderingMode(.palette)
-                .foregroundStyle(.white, .black.opacity(0.5))
-                .shadow(radius: 2)
+    private func startPlayback() {
+        guard !isLoadingPlayback, player == nil, let download else { return }
+        isLoadingPlayback = true
+
+        Task {
+            defer { isLoadingPlayback = false }
+
+            do {
+                let url: URL
+                if let cachedVideoFileURL,
+                   FileManager.default.fileExists(atPath: cachedVideoFileURL.path)
+                {
+                    url = cachedVideoFileURL
+                } else {
+                    url = try await MediaFileHelper.downloadToTemporaryFile(
+                        download: download, client: client
+                    )
+                    cachedVideoFileURL = url
+                }
+
+                let newPlayer = AVPlayer(url: url)
+                player = newPlayer
+                newPlayer.play()
+            } catch {
+                errorReporter.report(.mediaPreviewFailed(
+                    filename: download.filename,
+                    reason: error.localizedDescription
+                ))
+            }
         }
-        .buttonStyle(.plain)
     }
 
     private func openQuickLook() async {
@@ -313,20 +336,6 @@ struct VideoMessageView: View {
                     reason: error.localizedDescription
                 ))
             }
-        }
-    }
-
-    private func saveMedia() async {
-        guard let download else { return }
-        let cachedData = cachedVideoFileURL.flatMap { try? Data(contentsOf: $0) }
-        do {
-            try await MediaFileHelper.saveToFile(
-                download: download, client: client,
-                contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie],
-                data: cachedData
-            )
-        } catch {
-            errorReporter.report(.mediaSaveFailed(filename: download.filename, reason: error.localizedDescription))
         }
     }
 }

@@ -90,7 +90,7 @@ struct MessageView: View {
 
     private var canSaveMedia: Bool {
         switch message.kind {
-        case .image:
+        case .image, .video:
             return message.mediaDownload != nil
         case .gallery(_, let items):
             return items.contains {
@@ -103,8 +103,14 @@ struct MessageView: View {
     }
 
     private var saveMediaLabel: String {
-        if case .gallery = message.kind { return "Save gallery" }
-        return "Save image"
+        switch message.kind {
+        case .video:
+            return "Save video"
+        case .gallery:
+            return "Save gallery"
+        default:
+            return "Save image"
+        }
     }
 
     /// Whether reaction badges overlap the top edge, requiring extra top
