@@ -66,6 +66,7 @@ struct TimelineView: View {
     @State private var composeBarHeight: CGFloat = 0
     @State private var pendingScrollToEnd = false
     @State private var timelineInitialLoadComplete = false
+    @State private var shouldScrollToLatestAfterInitialLoad = false
     @State private var isLatestMessageVisible = false
     @State private var isDirectRoom = false
     @State private var roomPermissions: RoomPermissions?
@@ -322,15 +323,17 @@ struct TimelineView: View {
                     stickyUnreadMessageId = viewModel.firstUnreadMessageId
                 }
 
-                if let initialAnchorEventId,
-                   viewModel.events.contains(where: {
-                       $0.eventId.value == initialAnchorEventId
-                   }) {
+                let initialAnchorIndex = initialAnchorEventId.flatMap { anchor in
+                    viewModel.events.firstIndex { $0.eventId.value == anchor }
+                }
+                let didPositionAtInitialAnchor =
+                    initialAnchorEventId != nil && initialAnchorIndex != nil
+                if let initialAnchorEventId, didPositionAtInitialAnchor {
                     scroller.positionAtRowInitially(id: initialAnchorEventId)
                     await Task.yield()
                 }
+                shouldScrollToLatestAfterInitialLoad = !readOnly && !didPositionAtInitialAnchor
                 timelineInitialLoadComplete = true
-                scroller.didCompleteInitialLoad()
                 timelineViewSignposter.endInterval("roomTimelineInitialLoad", initialLoadState)
                 Task {
                     await viewModel.promoteToLiveIfAtEnd(isNearEnd: isNearEnd)
@@ -583,6 +586,16 @@ struct TimelineView: View {
 
             markAsReadIfNeeded(rows: rows)
             refreshEditLastMessageTarget()
+        }
+        .onChange(
+            of: timelineInitialLoadComplete && scroller.isScrollable,
+            initial: true
+        ) { _, isReady in
+            guard isReady else { return }
+            scroller.didCompleteInitialLoad()
+            guard shouldScrollToLatestAfterInitialLoad else { return }
+            shouldScrollToLatestAfterInitialLoad = false
+            scroller.scrollToEnd()
         }
         .onChange(of: scroller.isScrollable) { _, isScrollable in
             guard isScrollable else { return }
