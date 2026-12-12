@@ -725,7 +725,6 @@ private struct ToolbarRoomLabel: View {
                     mxcURL: room.avatarURL?.value,
                     size: avatarSize)
                 .fixedSize()
-                .padding(.leading, 6)
 
                 Text(room.displayName)
                     .font(.title3)
