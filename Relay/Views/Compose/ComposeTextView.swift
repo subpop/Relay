@@ -67,7 +67,7 @@ struct ComposeTextView: NSViewRepresentable {
         textView.drawsBackground = false
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
-        textView.textContainerInset = NSSize(width: 8, height: 10)
+        textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.font = MessageTextScale.baseFont
         textView.typingAttributes = [
             .font: MessageTextScale.baseFont,
@@ -661,7 +661,7 @@ final class ComposeInputTextView: NSTextView {
 
     /// Cached content height, updated after every text change.
     /// Initialized to a sensible single-line height (lineHeight + insets).
-    private(set) var cachedHeight: CGFloat = MessageTextScale.baseFontSize * 1.2 + 20
+    private(set) var cachedHeight: CGFloat = MessageTextScale.baseFontSize * 1.2 + 16
     private var isRecalculatingHeight = false
 
     override var intrinsicContentSize: NSSize {

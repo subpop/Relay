@@ -139,7 +139,7 @@ private struct ComposeBarContent: View {
     @Bindable var compose: ComposeViewModel
     @Binding var mentionSuggestionsHeight: CGFloat
     @Environment(RelayClient.self) private var client
-    @State private var textViewHeight: CGFloat = MessageTextScale.baseFontSize * 1.2 + 20
+    @State private var textViewHeight: CGFloat = MessageTextScale.baseFontSize * 1.2 + 16
     var onSend: () async -> Void
 
     var body: some View {
@@ -201,12 +201,12 @@ private struct ComposeBarContent: View {
                 .frame(height: textViewHeight)
                 .overlay(alignment: .topLeading) {
                     if compose.text.isEmpty {
-                        // Placeholder positioned to match textContainerInset (8, 10)
+                        // Placeholder positioned to match textContainerInset (8, 8)
                         // plus lineFragmentPadding (4).
                         Text("Message")
                             .foregroundStyle(.placeholder)
                             .padding(.leading, 12)
-                            .padding(.top, 10)
+                            .padding(.top, 8)
                             .allowsHitTesting(false)
                     }
                 }
@@ -295,7 +295,7 @@ private struct ComposeBarActions: View {
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 15, weight: .regular))
-                .frame(width: 36, height: 36)
+                .frame(width: 32, height: 32)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
