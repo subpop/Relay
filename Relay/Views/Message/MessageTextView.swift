@@ -28,6 +28,7 @@ import SwiftUI
 struct MessageTextView: NSViewRepresentable {
     let attributedString: NSAttributedString
     let isOutgoing: Bool
+    var isSecondary = false
 
     /// Called when the user clicks a `matrix.to` user mention link, with the Matrix user ID.
     var onUserTap: ((String) -> Void)?
@@ -56,7 +57,8 @@ struct MessageTextView: NSViewRepresentable {
     var highlightKeywords: [String] = []
 
     private var foregroundColor: NSColor {
-        isOutgoing ? .white : .labelColor
+        if isSecondary { return .secondaryLabelColor }
+        return isOutgoing ? .white : .labelColor
     }
 
     private var linkColor: NSColor {
@@ -90,6 +92,7 @@ struct MessageTextView: NSViewRepresentable {
     final class Coordinator {
         var lastAttributedString: NSAttributedString?
         var lastIsOutgoing: Bool?
+        var lastIsSecondary: Bool?
         var lastHighlightedUserId: String?
         var lastHighlightKeywords: [String] = []
         var cachedResolved: NSAttributedString?
@@ -177,6 +180,7 @@ struct MessageTextView: NSViewRepresentable {
         let resolved = resolved(for: attributedString)
         coordinator.lastAttributedString = attributedString
         coordinator.lastIsOutgoing = isOutgoing
+        coordinator.lastIsSecondary = isSecondary
         coordinator.lastHighlightedUserId = highlightedUserId
         coordinator.lastHighlightKeywords = highlightKeywords
         coordinator.cachedResolved = resolved
@@ -204,6 +208,7 @@ struct MessageTextView: NSViewRepresentable {
         let inputsChanged: Bool = {
             if coordinator.cachedResolved == nil { return true }
             if coordinator.lastIsOutgoing != isOutgoing { return true }
+            if coordinator.lastIsSecondary != isSecondary { return true }
             if coordinator.lastHighlightedUserId != highlightedUserId { return true }
             if coordinator.lastHighlightKeywords != highlightKeywords { return true }
             return attributedString !== coordinator.lastAttributedString
@@ -213,6 +218,7 @@ struct MessageTextView: NSViewRepresentable {
             let resolved = resolved(for: attributedString)
             coordinator.lastAttributedString = attributedString
             coordinator.lastIsOutgoing = isOutgoing
+            coordinator.lastIsSecondary = isSecondary
             coordinator.lastHighlightedUserId = highlightedUserId
             coordinator.lastHighlightKeywords = highlightKeywords
             coordinator.cachedResolved = resolved

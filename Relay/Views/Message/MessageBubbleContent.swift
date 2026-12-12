@@ -365,6 +365,7 @@ struct MessageBubbleContent: View {
             MessageTextView(
                 attributedString: emoteParsedBody,
                 isOutgoing: false,
+                isSecondary: true,
                 onUserTap: { actions.userTap($0) },
                 onRoomTap: actions.roomTap,
                 contextMessage: onPresentReactionPicker != nil ? message : nil,

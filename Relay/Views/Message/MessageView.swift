@@ -83,9 +83,15 @@ struct MessageView: View {
             && senderNameWidth > bubbleFrame.width + Self.reactionOverhang - reactionBadgeWidth
     }
 
+    /// Whether the message is a Matrix emote.
+    private var isEmote: Bool {
+        if case .emote = message.kind { return true }
+        return false
+    }
+
     /// Whether a sender name is displayed above the bubble.
     private var isSenderNameVisible: Bool {
-        showSenderName && !isOutgoing
+        showSenderName && !isOutgoing && !isEmote
     }
 
     private var canSaveMedia: Bool {
@@ -133,9 +139,15 @@ struct MessageView: View {
     /// right during a swipe-to-reply gesture.
     private var bubbleContent: some View {
         VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 2) {
-            HStack(alignment: .bottom, spacing: 6) {
+            HStack(alignment: !isOutgoing && isEmote ? .center : .bottom, spacing: 6) {
                 if !isOutgoing {
-                    if isLastInGroup {
+                    if isEmote {
+                        Image(systemName: "bubble.left")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28)
+                            .accessibilityHidden(true)
+                    } else if isLastInGroup {
                         AvatarView(
                             name: message.displayName,
                             mxcURL: message.senderAvatarURL?.value,
