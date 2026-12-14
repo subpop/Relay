@@ -149,6 +149,7 @@ struct MainView: View {
             searchModel.updateSearch(client: client, roomId: selectedRoomId)
         }
         .onChange(of: selectedRoomId) { _, roomId in
+            updateInviteTarget()
             mainViewSignposter.emitEvent("roomSelectionChanged")
             guard searchModel.isActive else { return }
             searchModel.errorReporter = errorReporter
@@ -187,6 +188,17 @@ struct MainView: View {
                 initialIdentifier: joinRoomIdentifier ?? "")
         }
         .sheet(isPresented: Binding(
+            get: { appActions.showInviteUser },
+            set: { appActions.showInviteUser = $0 }
+        )) {
+            if let roomId = appActions.inviteTargetRoomId {
+                InviteUserSheet(
+                    roomId: roomId,
+                    destinationName: inviteDestinationName(for: roomId)
+                )
+            }
+        }
+        .sheet(isPresented: Binding(
             get: { appActions.showBrowseRooms },
             set: { appActions.showBrowseRooms = $0 }
         )) {
@@ -202,6 +214,10 @@ struct MainView: View {
             if selectedSpaceId != nil {
                 selectedRoomId = nil
             }
+            updateInviteTarget()
+        }
+        .onChange(of: client.rooms.map(\.roomId.value)) {
+            updateInviteTarget()
         }
         .onChange(of: client.spaces.map(\.roomId.value)) {
             if let selectedSpaceId,
@@ -209,12 +225,14 @@ struct MainView: View {
             {
                 self.selectedSpaceId = nil
             }
+            updateInviteTarget()
         }
         .onChange(of: client.pendingDeepLink) { _, deepLink in
             guard let deepLink else { return }
             handleDeepLink(deepLink)
         }
         .onAppear {
+            updateInviteTarget()
             if let deepLink = client.pendingDeepLink {
                 handleDeepLink(deepLink)
             }
@@ -305,6 +323,27 @@ struct MainView: View {
         guard let selectedRoomId else { return nil }
         return client.rooms.first { $0.roomId.value == selectedRoomId }
             ?? client.invitedRooms.first { $0.roomId.value == selectedRoomId }
+    }
+
+    private func updateInviteTarget() {
+        if let room = currentRoom, room.membership == .join {
+            appActions.inviteTargetRoomId = room.roomId.value
+        } else if let selectedSpaceId,
+                  client.spaces.contains(where: { $0.roomId.value == selectedSpaceId }) {
+            appActions.inviteTargetRoomId = selectedSpaceId
+        } else {
+            appActions.inviteTargetRoomId = nil
+        }
+    }
+
+    private func inviteDestinationName(for roomId: String) -> String {
+        if let room = client.rooms.first(where: { $0.roomId.value == roomId }) {
+            return room.displayName
+        }
+        if let space = client.spaces.first(where: { $0.roomId.value == roomId }) {
+            return space.displayName
+        }
+        return "Room"
     }
 
     @ViewBuilder

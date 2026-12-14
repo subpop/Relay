@@ -350,6 +350,8 @@ final class AppActions {
     var showCreateSpace = false
     var showCreateDirectMessage = false
     var showJoinRoom = false
+    var showInviteUser = false
+    var inviteTargetRoomId: String?
     var showBrowseRooms = false
     var focusSearch = false
     var showQuickSwitch = false
@@ -402,6 +404,11 @@ struct FileMenuCommands: Commands {
                 appActions.showJoinRoom = true
             }
             .keyboardShortcut("j", modifiers: .command)
+
+            Button("Invite User…") {
+                appActions.showInviteUser = true
+            }
+            .disabled(appActions.inviteTargetRoomId == nil)
 
             Button("Browse Rooms…") {
                 appActions.showBrowseRooms = true

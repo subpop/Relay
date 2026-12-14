@@ -33,8 +33,8 @@ extension UTType {
 
 /// The Members tab of the timeline inspector, showing a searchable list of room members
 /// grouped by role, with a slide-in detail panel when a member is selected. Administrators
-/// can drag and drop members between role sections to promote or demote them. In space
-/// context, an invite section is shown at the top for inviting users by Matrix ID.
+/// can drag and drop members between role sections to promote or demote them. When the
+/// user can invite, an action opens a sheet for inviting users by Matrix ID.
 struct InspectorMembersTab: View {
     @Environment(\.errorReporter) private var errorReporter
 
@@ -51,6 +51,7 @@ struct InspectorMembersTab: View {
 
     @State private var searchText = ""
     @State private var displayedProfile: UserProfile?
+    @State private var isShowingInviteSheet = false
 
 
     private var filteredMembers: [RoomMemberDetails] {
@@ -149,6 +150,12 @@ struct InspectorMembersTab: View {
                 displayedProfile = resolved
             }
         }
+        .sheet(isPresented: $isShowingInviteSheet) {
+            InviteUserSheet(
+                roomId: viewModel.roomId,
+                destinationName: viewModel.details?.name ?? (context == .space ? "Space" : "Room")
+            )
+        }
     }
 
     // MARK: - Member List
@@ -161,10 +168,6 @@ struct InspectorMembersTab: View {
 
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    if context == .space, canInvite {
-                        inviteSection
-                    }
-
                     roleSection(
                         title: "Administrators",
                         icon: "crown",
@@ -186,7 +189,8 @@ struct InspectorMembersTab: View {
                         icon: "person",
                         color: .secondary,
                         members: regularMembers,
-                        targetPowerLevel: 0
+                        targetPowerLevel: 0,
+                        showsInviteButton: true
                     )
                 }
                 .padding(.vertical, 4)
@@ -233,21 +237,25 @@ struct InspectorMembersTab: View {
         icon: String,
         color: Color,
         members: [RoomMemberDetails],
-        targetPowerLevel: Int
+        targetPowerLevel: Int,
+        showsInviteButton: Bool = false
     ) -> some View {
-        if !members.isEmpty || canEditRoles {
+        if !members.isEmpty || canEditRoles || (showsInviteButton && canInvite) {
             roleSectionHeader(
                 title: title,
                 icon: icon,
                 color: color,
-                count: members.count
+                count: members.count,
+                showsInviteButton: showsInviteButton
             )
 
             if members.isEmpty {
-                dropPlaceholder(color: color)
-                    .dropDestination(for: MemberDragItem.self) { items, _ in
-                        handleDrop(items, powerLevel: targetPowerLevel)
-                    } isTargeted: { _ in }
+                if canEditRoles {
+                    dropPlaceholder(color: color)
+                        .dropDestination(for: MemberDragItem.self) { items, _ in
+                            handleDrop(items, powerLevel: targetPowerLevel)
+                        } isTargeted: { _ in }
+                }
             } else {
                 memberRows(members)
                     .dropDestination(for: MemberDragItem.self) { items, _ in
@@ -261,13 +269,25 @@ struct InspectorMembersTab: View {
         title: String,
         icon: String,
         color: Color,
-        count: Int
+        count: Int,
+        showsInviteButton: Bool
     ) -> some View {
         HStack {
             Label("\(title) (\(count))", systemImage: icon)
                 .font(.caption)
                 .foregroundStyle(color)
             Spacer()
+            if showsInviteButton && canInvite {
+                Button {
+                    isShowingInviteSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("Invite a user")
+                .accessibilityLabel("Invite a user")
+            }
         }
         .padding(.horizontal)
         .padding(.top, 12)
@@ -344,21 +364,6 @@ struct InspectorMembersTab: View {
         return true
     }
 
-    // MARK: - Invite Section
-
-    private var inviteSection: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Invite to Space")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                InviteUserSection(roomId: viewModel.roomId)
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-        }
-    }
 }
 
 #Preview("Room") {
