@@ -214,8 +214,8 @@ final class RelayClient {
         let roomId: String
         /// The room's display name.
         let roomName: String
-        /// The sender's display name, if known.
-        let authorName: String?
+        /// The sender's display name, or Matrix ID when no display name is known.
+        let authorName: String
         /// The message body.
         let body: String
         /// Whether the message mentions the local user.

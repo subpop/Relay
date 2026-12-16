@@ -52,6 +52,7 @@ struct RelayNotificationDeliveryTests {
         #expect(notification?.eventId == "$mention")
         #expect(notification?.isMention == true)
         #expect(notification?.roomName == "Test")
+        #expect(notification?.authorName == "@alice:example.org")
     }
 
     @Test(.timeLimit(.minutes(1))) func ignoresReplayedMessagesUntilReset() async {

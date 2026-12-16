@@ -301,7 +301,7 @@ struct RelayApp: App {
     /// (`.passive`) but the sound still plays.
     private func handleNotificationEvent(_ event: RelayClient.RoomMessageNotification) {
         let content = UNMutableNotificationContent()
-        content.title = event.isDirect ? event.roomName : "\(event.authorName ?? "Unknown sender") in \(event.roomName)"
+        content.title = event.isDirect ? event.roomName : "\(event.authorName) in \(event.roomName)"
         content.body = event.body
         content.sound = .default
         content.threadIdentifier = event.roomId

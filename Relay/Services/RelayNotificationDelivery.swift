@@ -71,7 +71,7 @@ final class RelayNotificationDelivery {
                     eventId: event.eventId.value,
                     roomId: roomId.value,
                     roomName: room.displayName,
-                    authorName: room.memberDetails[event.sender]?.displayname,
+                    authorName: room.memberDetails[event.sender]?.displayname ?? event.sender.value,
                     body: content.body,
                     isMention: mention,
                     isDirect: room.isDirect)
