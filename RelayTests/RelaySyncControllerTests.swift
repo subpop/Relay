@@ -32,7 +32,7 @@ struct RelaySyncControllerTests {
         controller.stop()
         #expect(controller.stopRequested)
         #expect(!controller.hasLoop)
-        #expect(controller.lastRestartAt == nil)
+        #expect(controller.lastLivenessBaselineAt == nil)
         controller.cancelLoop()
         #expect(!controller.stopRequested)
     }

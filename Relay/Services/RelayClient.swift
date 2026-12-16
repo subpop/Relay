@@ -90,6 +90,8 @@ final class RelayClient {
 
         /// When the last live delta arrived.
         var lastSyncAt: Date?
+        /// When the last decoded sync response arrived, before delta processing.
+        var lastSyncResponseAt: Date?
         /// Live deltas seen since session start.
         var totalDeltas = 0
         /// Timeline events carried by those deltas.
@@ -120,15 +122,20 @@ final class RelayClient {
             samples.removeAll { $0.date < cutoff }
         }
 
-        /// Long-poll syncs return within about 30 s even when idle, so
-        /// silence well past that means the connection died.
+        /// Record the time the sync engine received a successful response.
+        mutating func recordResponse(at date: Date?) {
+            lastSyncResponseAt = date
+        }
+
+        /// Long-poll sync responses normally arrive within about 30 s,
+        /// so a substantially longer gap suggests the connection died.
         static let stallThreshold: TimeInterval = 90
 
-        /// Whether no delta has arrived since the later of the last delta
-        /// and `restartedAt` for longer than `stallThreshold`. False
-        /// until there is any activity to measure from.
-        func isStalled(restartedAt: Date?, now: Date = Date()) -> Bool {
-            guard let last = [lastSyncAt, restartedAt].compactMap({ $0 }).max() else {
+        /// Whether no response has arrived since the later of the last
+        /// response and loop baseline for longer than `stallThreshold`.
+        /// False until there is a response or loop baseline to measure from.
+        func isStalled(baselineAt: Date?, now: Date = Date()) -> Bool {
+            guard let last = [lastSyncResponseAt, baselineAt].compactMap({ $0 }).max() else {
                 return false
             }
             return now.timeIntervalSince(last) > Self.stallThreshold
@@ -2558,8 +2565,24 @@ final class RelayClient {
         guard !syncController.isRestarting else { return }
         let status = syncController.usingSlidingSync ? client.slidingSyncStatus : client.syncStatus
         guard case .idle = status else {
-            if syncStats.isStalled(restartedAt: syncController.lastRestartAt) {
-                await restartSync(reason: "no sync response")
+            let responseAt: Date?
+            if syncController.usingSlidingSync {
+                responseAt = await client.slidingSync.lastSuccessfulResponseAt
+            } else {
+                responseAt = await client.sync.lastSuccessfulResponseAt()
+            }
+            syncStats.recordResponse(at: responseAt)
+            if syncStats.isStalled(baselineAt: syncController.lastLivenessBaselineAt) {
+                let now = Date()
+                let responseAge = responseAt.map { Int(now.timeIntervalSince($0)) } ?? -1
+                let deltaAge = syncStats.lastSyncAt.map { Int(now.timeIntervalSince($0)) } ?? -1
+                let mode = syncController.usingSlidingSync ? "sliding" : "classic"
+                RelayLog.sync.info(
+                    "Sync response heartbeat stalled mode=\(mode, privacy: .public) responseAgeSeconds=\(responseAge, privacy: .public) deltaAgeSeconds=\(deltaAge, privacy: .public)")
+                syncSignposter.emitEvent(
+                    "syncResponseHeartbeatStalled",
+                    "mode \(mode), response age \(responseAge)s, delta age \(deltaAge)s")
+                await restartSync(reason: "stale sync response heartbeat")
             }
             return
         }
@@ -3169,6 +3192,10 @@ final class RelayClient {
                 for roomId in changes.roomIds {
                     self.roomRevisions[roomId.value, default: 0] += 1
                 }
+                RelayLog.sync.debug(
+                    "Sync room revisions bumped rooms=\(changes.roomIds.count, privacy: .public)")
+                syncSignposter.emitEvent(
+                    "roomRevisionsBumped", "rooms \(changes.roomIds.count)")
                 self.scheduleRoomCacheUpdate(
                     changes.requiresFullRefresh ? .full : .rooms(changes.roomIds))
             },

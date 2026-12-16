@@ -97,8 +97,6 @@ final class TimelineViewModel {
 
     /// Raw snapshot behind ``renderedEvents`` (for thread roots).
     private var snapshot: [MessageEvent] = []
-    /// Reply targets fetched when they are outside the stored timeline window.
-    @ObservationIgnored private var fetchedReplyEvents: [EventId: MessageEvent] = [:]
     /// Member map behind ``renderedEvents``.
     private var members: [UserId: MemberContent] = [:]
     /// Local delivery states for staged echoes.
@@ -471,7 +469,6 @@ final class TimelineViewModel {
         let nextSnapshot = Self.liveSlice(
             payload.snapshot, keeping: page == .older && around != nil ? .older : .newer)
         let nextMembers = await client.roomMembersMap(roomId: roomID)
-        let replyEvents = await fetchReplyEvents(for: nextSnapshot)
         let renderState = timelineSignposter.beginInterval(
             "renderTimelineEvents", id: timelineSignposter.makeSignpostID(),
             "events \(nextSnapshot.count)")
@@ -480,8 +477,7 @@ final class TimelineViewModel {
             members: nextMembers,
             localUser: client.localUserId,
             highlightKeywords: highlights,
-            sendStates: payload.sendStates,
-            replyEvents: replyEvents)
+            sendStates: payload.sendStates)
         timelineSignposter.endInterval("renderTimelineEvents", renderState)
         let decryptState = timelineSignposter.beginInterval(
             "resolveTimelineDecryptionFailures", id: timelineSignposter.makeSignpostID())
@@ -495,6 +491,8 @@ final class TimelineViewModel {
         sendStates = payload.sendStates
         renderedEvents = nextRenderedEvents
         decryptionFailures = nextDecryptionFailures
+        RelayLog.timeline.debug(
+            "Live timeline refresh completed events=\(nextSnapshot.count, privacy: .public)")
         let hasNewer = around != nil && (payload.hasNewerStoredEvents
             || (page == .older && payload.snapshot.count > Self.liveLimit))
         if hasNewer {
@@ -766,14 +764,12 @@ final class TimelineViewModel {
             guard !Task.isCancelled else { return false }
             renderSnapshot.append(await client.decryptEvent(event, in: roomID) ?? event)
         }
-        let replyEvents = await fetchReplyEvents(for: renderSnapshot)
         let nextRenderedEvents = ObservableTimelineEvent.render(
             renderSnapshot,
             members: nextMembers,
             localUser: client.localUserId,
             highlightKeywords: highlights,
-            sendStates: payload.sendStates,
-            replyEvents: replyEvents)
+            sendStates: payload.sendStates)
         let nextDecryptionFailures = await decryptionFailureMap(for: nextRenderedEvents)
         guard window == expectedWindow, !Task.isCancelled else { return false }
         snapshot = renderSnapshot
@@ -1236,33 +1232,6 @@ final class TimelineViewModel {
         await renderDetached(events: Self.focusedSlice(events, start: start))
     }
 
-    /// Fetch reply targets missing from the current timeline window. The
-    /// targets are passed to rendering separately so old messages do not
-    /// appear as extra rows.
-    private func fetchReplyEvents(for events: [MessageEvent]) async -> [EventId: MessageEvent] {
-        let storedEventIds = Set(events.map(\.eventId))
-        let missingReplyIds = Set(events.compactMap { $0.relatesTo?.inReplyTo?.eventId })
-            .subtracting(storedEventIds)
-            .subtracting(fetchedReplyEvents.keys)
-        guard !missingReplyIds.isEmpty, let messages = client.messageClient else {
-            return fetchedReplyEvents
-        }
-
-        let roomId = roomID
-        await withTaskGroup(of: (EventId, MessageEvent?).self) { group in
-            for eventId in missingReplyIds where !Task.isCancelled {
-                group.addTask {
-                    (eventId, try? await messages.event(roomId, eventId))
-                }
-            }
-            for await (eventId, event) in group {
-                guard !Task.isCancelled, let event, event.eventId == eventId else { continue }
-                fetchedReplyEvents[eventId] = await client.decryptEvent(event, in: roomId) ?? event
-            }
-        }
-        return fetchedReplyEvents
-    }
-
     /// Render a detached (focus/thread) window. Marker columns come
     /// from a single indexed row fetch; members resolve from memory.
     private func renderDetached(events snapshot: [MessageEvent]) async {
@@ -1271,14 +1240,12 @@ final class TimelineViewModel {
         let marker = await client.markerSummary(roomId: roomID)
         guard !Task.isCancelled, window == renderingWindow else { return }
         let nextSendStates = sendStatesById(in: snapshot)
-        let replyEvents = await fetchReplyEvents(for: snapshot)
         let nextRenderedEvents = ObservableTimelineEvent.render(
             snapshot,
             members: nextMembers,
             localUser: client.localUserId,
             highlightKeywords: highlights,
-            sendStates: nextSendStates,
-            replyEvents: replyEvents)
+            sendStates: nextSendStates)
         let nextDecryptionFailures = await decryptionFailureMap(
             for: nextRenderedEvents)
         guard !Task.isCancelled, window == renderingWindow else { return }

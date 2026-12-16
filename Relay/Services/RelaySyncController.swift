@@ -33,7 +33,7 @@ final class RelaySyncController {
     private(set) var stopRequested = false
     private(set) var usingSlidingSync = false
     private(set) var isRestarting = false
-    private(set) var lastRestartAt: Date?
+    private(set) var lastLivenessBaselineAt: Date?
     var hasLoop: Bool { syncTask != nil }
 
     func startLoop(
@@ -43,6 +43,7 @@ final class RelaySyncController {
     ) {
         guard syncTask == nil else { return }
         stopRequested = false
+        lastLivenessBaselineAt = Date()
         let useSliding = slidingEnabled && client.canUseSlidingSync
         usingSlidingSync = useSliding
         let generation = UUID()
@@ -98,7 +99,7 @@ final class RelaySyncController {
     }
 
     func markRestarted() {
-        lastRestartAt = Date()
+        lastLivenessBaselineAt = Date()
     }
 
     func startNetworkMonitor(
@@ -152,7 +153,7 @@ final class RelaySyncController {
         monitor = nil
         pathGeneration = UUID()
         lastPathInterfaces = nil
-        lastRestartAt = nil
+        lastLivenessBaselineAt = nil
         wakeTask?.cancel()
         wakeTask = nil
         restartTask?.cancel()

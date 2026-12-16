@@ -72,15 +72,28 @@ struct SyncStatsTests {
         #expect(abs(rates.eventsPerMinute - 6) < 0.001)
     }
 
-    @Test func stallMeasuresFromLastDeltaOrRestart() {
+    @Test func stallMeasuresFromLastResponseOrLoopBaseline() {
         var stats = RelayClient.SyncStats()
         let now = Date()
-        #expect(!stats.isStalled(restartedAt: nil, now: now))
+        #expect(!stats.isStalled(baselineAt: nil, now: now))
         stats.record(delta: delta(), at: now.addingTimeInterval(-120))
-        #expect(stats.isStalled(restartedAt: nil, now: now))
-        #expect(!stats.isStalled(restartedAt: now.addingTimeInterval(-10), now: now))
-        stats.record(delta: delta(), at: now.addingTimeInterval(-10))
-        #expect(!stats.isStalled(restartedAt: nil, now: now))
+        #expect(!stats.isStalled(baselineAt: nil, now: now))
+        stats.recordResponse(at: now.addingTimeInterval(-120))
+        #expect(stats.isStalled(baselineAt: nil, now: now))
+        #expect(!stats.isStalled(baselineAt: now.addingTimeInterval(-10), now: now))
+        stats.recordResponse(at: now.addingTimeInterval(-10))
+        #expect(!stats.isStalled(baselineAt: nil, now: now))
+        stats.recordResponse(at: nil)
+        #expect(!stats.isStalled(baselineAt: now.addingTimeInterval(-10), now: now))
+    }
+
+    @Test func recordingResponseDoesNotChangeDeltaActivity() {
+        var stats = RelayClient.SyncStats()
+        let responseAt = Date()
+        stats.recordResponse(at: responseAt)
+        #expect(stats.lastSyncResponseAt == responseAt)
+        #expect(stats.lastSyncAt == nil)
+        #expect(stats.totalDeltas == 0)
     }
 
     @Test func emptyStatsReportZeroRates() {
@@ -141,6 +154,7 @@ struct SyncStatsTests {
         #expect(stats.totalToDeviceEvents == fresh.totalToDeviceEvents)
         #expect(stats.lastOneTimeKeyCount == fresh.lastOneTimeKeyCount)
         #expect(stats.lastSyncAt == fresh.lastSyncAt)
+        #expect(stats.lastSyncResponseAt == fresh.lastSyncResponseAt)
         #expect(stats.lastSyncError == fresh.lastSyncError)
         #expect(stats.lastSyncErrorAt == fresh.lastSyncErrorAt)
         #expect(stats.samples.isEmpty)

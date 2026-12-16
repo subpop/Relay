@@ -18,6 +18,9 @@ import MatrixKitSwiftData
 import OSLog
 import SwiftData
 
+private nonisolated let roomChangeSignposter = OSSignposter(
+    subsystem: "app.subpop.Relay.performance", category: "SyncDelivery")
+
 /// Owns the active normalized store and coalesces room-index rebuilds.
 /// Observable room snapshots are published by `RelayClient`, not retained here.
 enum RoomIndexInvalidation: Sendable {
@@ -91,6 +94,11 @@ final class RelayRoomStore {
         changeTask = Task { @MainActor [weak self] in
             for await changes in stream {
                 guard !Task.isCancelled, self != nil else { return }
+                RelayLog.store.debug(
+                    "Sync store change consumed rooms=\(changes.roomIds.count, privacy: .public) fullRefresh=\(changes.requiresFullRefresh, privacy: .public)")
+                roomChangeSignposter.emitEvent(
+                    "storeChangeConsumed",
+                    "rooms \(changes.roomIds.count), full refresh \(changes.requiresFullRefresh)")
                 onChange(changes)
             }
         }
