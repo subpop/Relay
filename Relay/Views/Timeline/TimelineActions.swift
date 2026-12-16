@@ -177,7 +177,7 @@ final class TimelineActions: Equatable {
                 scrollToRow(message.eventId.value)
                 setHighlightedMessage(eventID)
             } else {
-                setAnchoredMessage(eventID)
+                setFocusedMessage(eventID)
             }
         }
         self.reply = { message in
