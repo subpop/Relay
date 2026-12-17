@@ -68,7 +68,7 @@ struct TimelineView: View {
     @State private var timelineInitialLoadComplete = false
     @State private var shouldScrollToLatestAfterInitialLoad = false
     @State private var isLatestMessageVisible = false
-    @State private var isDirectRoom = false
+    @State private var roomJoinRule: String?
     @State private var roomPermissions: RoomPermissions?
     @State private var roomPermissionsRoomId: String?
     @State private var highlightedMessageId: String?
@@ -94,7 +94,6 @@ struct TimelineView: View {
 
     @AppStorage("safety.sendReadReceipts") private var sendReadReceipts = true
     @AppStorage("safety.sendTypingNotifications") private var sendTypingNotifications = true
-    @AppStorage("safety.mediaPreviewMode") private var mediaPreviewMode = "privateOnly"
     @AppStorage("behavior.showURLPreviews") private var globalShowURLPreviews = true
     @AppStorage("behavior.alwaysLoadNewest") private var alwaysLoadNewest = true
     @AppStorage("behavior.showMembershipEvents") private var globalShowMembershipEvents = true
@@ -132,9 +131,7 @@ struct TimelineView: View {
     }
 
     private var shouldAutoRevealMedia: Bool {
-        if let override = roomOverrides.showMediaPreviews { return override }
-        if mediaPreviewMode == "allRooms" { return true }
-        return isDirectRoom
+        client.mediaPreviewConfig(for: roomId).showsMediaPreviews(joinRule: roomJoinRule)
     }
 
     private var bottomContentMargin: CGFloat {
@@ -302,7 +299,7 @@ struct TimelineView: View {
                     members: compose.members
                 )
 
-                isDirectRoom = viewModel.isDirectRoom
+                roomJoinRule = viewModel.joinRule
                 successorRoomId = viewModel.successorRoomId
 
                 async let loadedRoomPermissions = fetchRoomPermissions()

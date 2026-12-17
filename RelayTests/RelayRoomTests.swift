@@ -244,6 +244,14 @@ struct RelayRoomTests {
         #expect(RoomRowData.from(room: room, isMuted: false).notificationCount == 4)
     }
 
+    @Test func rowMappingCarriesJoinRule() {
+        let row = SDRoom(
+            roomId: "!test:example.com",
+            membership: Membership.join.rawValue)
+        row.joinRule = "knock_restricted"
+        #expect(RelayClient.relayRoom(row: row, members: []).joinRule == "knock_restricted")
+    }
+
     @Test func dmDisplayNamePrefersMemberDisplayname() {
         // Regression (0.6.5): DM rooms rendered the peer's user ID
         // instead of their display name.

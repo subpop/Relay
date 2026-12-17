@@ -160,4 +160,85 @@ final class RelayMediaService {
                 "Media \(operation, privacy: .public) failed for \(mxcURL, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
         }
     }
+
+    // MARK: - Media Previews
+
+    /// Sets the account-wide `media_previews` value and returns the
+    /// configuration now stored.
+    func setMediaPreviews(
+        _ value: MediaPreviewConfig.MediaPreviews, client: MatrixClient?
+    ) async throws -> MediaPreviewConfig {
+        guard let client else { throw MatrixError.notAuthenticated }
+        let type = MediaPreviewConfig.eventType
+        // Start from the server's copy so other properties, including
+        // values this version doesn't recognise, are kept.
+        var content = try await client.accountData.get(type) ?? [:]
+        content[MediaPreviewConfig.mediaPreviewsKey] = .string(value.rawValue)
+        try await client.accountData.put(type, content: content)
+        return MediaPreviewConfig(content: content)
+    }
+
+    /// Sets a room's `media_previews` value, or removes it (`nil`) so the
+    /// account-wide value applies, and returns the room's configuration.
+    func setMediaPreviews(
+        _ value: MediaPreviewConfig.MediaPreviews?, roomId: RoomId, client: MatrixClient?
+    ) async throws -> MediaPreviewConfig {
+        guard let client else { throw MatrixError.notAuthenticated }
+        let type = MediaPreviewConfig.eventType
+        var content = try await client.accountData.getRoom(roomId, type) ?? [:]
+        content[MediaPreviewConfig.mediaPreviewsKey] = value.map { .string($0.rawValue) }
+        try await client.accountData.putRoom(roomId, type, content: content)
+        return MediaPreviewConfig(content: content)
+    }
+
+    /// Moves Relay's local media preview settings into account data once
+    /// per account, so other clients and devices follow them. When the
+    /// account has no global configuration, Relay's local choice is
+    /// uploaded. Local per-room overrides become room configurations
+    /// unless the room already has a `media_previews` value. A failed
+    /// global step is retried at the next launch; per-room failures are
+    /// logged and dropped. Returns the configurations it uploaded.
+    func migrateLocalMediaPreviewSettings(
+        userId: UserId, client: MatrixClient
+    ) async -> (global: MediaPreviewConfig?, rooms: [String: MediaPreviewConfig]) {
+        let defaults = UserDefaults.standard
+        let doneKey = "mediaPreviewConfigMigrated.\(userId.value)"
+        let legacyModeKey = "safety.mediaPreviewMode"
+        guard !defaults.bool(forKey: doneKey) else { return (nil, [:]) }
+        let type = MediaPreviewConfig.eventType
+        let key = MediaPreviewConfig.mediaPreviewsKey
+        var global: MediaPreviewConfig?
+        do {
+            if try await client.accountData.get(type) == nil {
+                // "privateOnly" was Relay's default, so an unset value maps
+                // to `private` too.
+                let local: MediaPreviewConfig.MediaPreviews =
+                    defaults.string(forKey: legacyModeKey) == "allRooms" ? .on : .private
+                let content: [String: AnyCodable] = [key: .string(local.rawValue)]
+                try await client.accountData.put(type, content: content)
+                global = MediaPreviewConfig(content: content)
+            }
+        } catch {
+            RelayLog.session.warning(
+                "Media preview migration failed: \(error.localizedDescription, privacy: .private)")
+            return (nil, [:])
+        }
+        var rooms: [String: MediaPreviewConfig] = [:]
+        for (roomId, show) in RoomBehaviorStore.shared.takeMediaPreviewOverrides() {
+            let id = RoomId(unchecked: roomId)
+            do {
+                var content = try await client.accountData.getRoom(id, type) ?? [:]
+                guard content[key] == nil else { continue }
+                content[key] = .string(show ? "on" : "off")
+                try await client.accountData.putRoom(id, type, content: content)
+                rooms[roomId] = MediaPreviewConfig(content: content)
+            } catch {
+                RelayLog.session.warning(
+                    "Media preview migration skipped a room: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+        defaults.removeObject(forKey: legacyModeKey)
+        defaults.set(true, forKey: doneKey)
+        return (global, rooms)
+    }
 }

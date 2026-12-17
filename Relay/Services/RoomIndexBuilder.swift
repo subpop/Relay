@@ -165,6 +165,7 @@ actor RoomIndexBuilder {
         room.isFavourite = row.isFavourite
         room.isEncrypted = row.isEncrypted
         room.isDirect = row.isDirect
+        room.joinRule = row.joinRule
         room.successorRoomId = row.successorRoomId
         room.inviterId = row.inviterId.map { UserId(unchecked: $0) }
         room.parentSpaceIds = parentSpaceIds

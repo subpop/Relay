@@ -390,6 +390,11 @@ final class RelayClient {
     /// traffic. Observed separately from `roomRevisions` so typing
     /// storms don't trigger full timeline re-renders.
     var typingRevisions: [String: UInt64] = [:]
+    /// Global `m.media_preview_config` account data as last synced, nil
+    /// when the account has none.
+    private(set) var globalMediaPreviewConfig: MediaPreviewConfig?
+    /// Room `m.media_preview_config` account data as last synced, by room ID.
+    private(set) var roomMediaPreviewConfigs: [String: MediaPreviewConfig] = [:]
     /// Secret storage for the session blob and crypto material.
     /// Injected so tests can substitute an ephemeral store: the
     /// default live keychain is shared with the running app, and a
@@ -633,6 +638,8 @@ final class RelayClient {
         spaceChildIds = [:]
         roomStore.reset(userId: userId)
         imagePackRefreshedRooms = []
+        globalMediaPreviewConfig = nil
+        roomMediaPreviewConfigs = [:]
         UserDefaults.standard.removeObject(forKey: "selectedRoomId")
         RelayLog.session.info("Signed out (reason: \(reason, privacy: .public))")
         if let client {
@@ -1925,6 +1932,63 @@ final class RelayClient {
         return NSImage(data: data)
     }
 
+    // MARK: - Media Previews
+
+    /// The media preview configuration in effect for a room (Matrix v1.20).
+    func mediaPreviewConfig(for roomId: String) -> MediaPreviewConfig.Resolved {
+        MediaPreviewConfig.resolved(
+            global: globalMediaPreviewConfig, room: roomMediaPreviewConfigs[roomId])
+    }
+
+    /// Sets the account-wide `media_previews` value.
+    func setMediaPreviews(_ value: MediaPreviewConfig.MediaPreviews) async throws {
+        globalMediaPreviewConfig = try await mediaService.setMediaPreviews(value, client: client)
+    }
+
+    /// Sets a room's `media_previews` value, or removes it (`nil`) so the
+    /// account-wide value applies.
+    func setMediaPreviews(_ value: MediaPreviewConfig.MediaPreviews?, roomId: String) async throws {
+        roomMediaPreviewConfigs[roomId] = try await mediaService.setMediaPreviews(
+            value, roomId: RoomId(unchecked: roomId), client: client)
+    }
+
+    /// Reloads both configurations from the store.
+    private func loadMediaPreviewConfigs() {
+        guard let reader = storeReader else { return }
+        let type = MediaPreviewConfig.eventType
+        let global = (try? reader.accountData(type)).map(MediaPreviewConfig.init(content:))
+        if global != globalMediaPreviewConfig {
+            globalMediaPreviewConfig = global
+        }
+        let rooms = ((try? reader.roomAccountData(type)) ?? [:])
+            .reduce(into: [String: MediaPreviewConfig]()) { result, entry in
+                result[entry.key.value] = MediaPreviewConfig(content: entry.value)
+            }
+        if rooms != roomMediaPreviewConfigs {
+            roomMediaPreviewConfigs = rooms
+        }
+    }
+
+    private static func touchesMediaPreviewConfig(_ delta: SyncDelta) -> Bool {
+        let type = MediaPreviewConfig.eventType
+        return delta.accountData.contains { $0.type == type }
+            || delta.joined.values.contains { room in
+                room.accountData.contains { $0.type == type }
+            }
+    }
+
+    /// Uploads Relay's local media preview settings once per account (see
+    /// `RelayMediaService.migrateLocalMediaPreviewSettings`).
+    private func migrateLocalMediaPreviewSettings(client: MatrixClient, userId: UserId) async {
+        let migrated = await mediaService.migrateLocalMediaPreviewSettings(
+            userId: userId, client: client)
+        guard self.client === client else { return }
+        if let global = migrated.global {
+            globalMediaPreviewConfig = global
+        }
+        roomMediaPreviewConfigs.merge(migrated.rooms) { _, new in new }
+    }
+
     // MARK: - Stickers
 
     /// Account-data type holding the user's own sticker pack: an image pack
@@ -2863,6 +2927,9 @@ final class RelayClient {
             "joined rooms \(delta.joined.count)")
         defer { syncSignposter.endInterval("handleSyncDelta", state) }
         syncStats.record(delta: delta)
+        if Self.touchesMediaPreviewConfig(delta) {
+            loadMediaPreviewConfigs()
+        }
         // The writer's change stream refreshes room snapshots; revisions
         // wake timelines independently of that work.
         for roomId in delta.joined.keys {
@@ -3178,6 +3245,10 @@ final class RelayClient {
             })
         {
             await typingTracker.setLocalUser(client.userId)
+            loadMediaPreviewConfigs()
+            if let userId = client.userId {
+                Task { await migrateLocalMediaPreviewSettings(client: client, userId: userId) }
+            }
         }
     }
 
@@ -3382,6 +3453,8 @@ final class RelayClient {
         await typingTracker.setLocalUser(nil)
         guard self.client === client else { return }
         imagePackRefreshedRooms = []
+        globalMediaPreviewConfig = nil
+        roomMediaPreviewConfigs = [:]
         cachedRooms = []
         pendingRoomLeaves.reset()
         pendingJoinedRooms = [:]

@@ -113,6 +113,9 @@ enum RelayError: LocalizedError, Sendable {
     /// The user's own sticker pack could not be updated.
     case stickerPackUpdateFailed(String)
 
+    /// The media preview setting could not be saved to account data.
+    case mediaPreviewSettingFailed(String)
+
     // MARK: Verification
 
     /// Session verification failed.
@@ -205,6 +208,8 @@ enum RelayError: LocalizedError, Sendable {
             String(localized: "Could Not Create iCloud Link", comment: "Error alert title: uploading a file to iCloud Drive to share a link failed")
         case .stickerPackUpdateFailed:
             String(localized: "Could Not Update Stickers", comment: "Error alert title: adding a sticker to, or removing one from, the user's sticker pack failed")
+        case .mediaPreviewSettingFailed:
+            String(localized: "Could Not Change Media Previews", comment: "Error alert title: saving the media preview setting to the user's Matrix account failed")
         case .verificationFailed:
             String(localized: "Verification Failed", comment: "Error alert title: device/session cross-signing verification failed")
         case .keyBackupRestoreFailed:
@@ -282,6 +287,8 @@ enum RelayError: LocalizedError, Sendable {
         case .iCloudLinkFailed(let filename, let reason):
             String(localized: "Could not share \(filename) through iCloud: \(reason)", comment: "Error alert message: filename is the attachment's name, reason is why creating the iCloud link failed")
         case .stickerPackUpdateFailed(let reason):
+            reason
+        case .mediaPreviewSettingFailed(let reason):
             reason
         case .verificationFailed(let reason):
             reason

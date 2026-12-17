@@ -49,6 +49,8 @@ struct RelayRoom: Identifiable, Hashable, Sendable {
     var isFavourite = false
     var isEncrypted = false
     var isDirect = false
+    /// `join_rule` from `m.room.join_rules`, nil when unknown.
+    var joinRule: String?
     var successorRoomId: String?
     var inviterId: UserId?
     var pinnedEventIds: [String] = []

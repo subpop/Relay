@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import MatrixKit
 import SwiftUI
 
 /// The Behavior tab of the timeline inspector, showing per-room overrides for
@@ -26,7 +27,37 @@ struct InspectorBehaviorTab: View {
     @AppStorage("behavior.showMembershipEvents") private var globalShowMembershipEvents = true
     @AppStorage("behavior.showStateEvents") private var globalShowStateEvents = true
 
+    @Environment(RelayClient.self) private var client
+
     private let store = RoomBehaviorStore.shared
+
+    private var joinRule: String? {
+        client.storedRoom(RoomId(unchecked: roomId))?.joinRule
+    }
+
+    /// The room's own `media_previews` value, nil when it follows the
+    /// account-wide setting.
+    private var roomMediaPreviews: MediaPreviewConfig.MediaPreviews? {
+        client.roomMediaPreviewConfigs[roomId]?.mediaPreviews
+    }
+
+    /// Whether media shows automatically here under the account-wide setting.
+    private var globalShowsMediaPreviews: Bool {
+        MediaPreviewConfig.resolved(global: client.globalMediaPreviewConfig, room: nil)
+            .showsMediaPreviews(joinRule: joinRule)
+    }
+
+    /// The room's media preview override, stored in room account data.
+    private var mediaPreviewOverride: Binding<Bool?> {
+        Binding(
+            get: {
+                roomMediaPreviews.map {
+                    MediaPreviewConfig.Resolved(mediaPreviews: $0, inviteAvatars: .on)
+                        .showsMediaPreviews(joinRule: joinRule)
+                }
+            },
+            set: { setMediaPreviewOverride($0) })
+    }
 
     var body: some View {
         ScrollView {
@@ -50,12 +81,11 @@ struct InspectorBehaviorTab: View {
                 BehaviorOverrideToggle(
                     label: "Show Media Previews",
                     icon: "photo",
-                    override: $overrides.showMediaPreviews,
-                    globalDefault: true,
-                    globalLabel: "Default"
+                    override: mediaPreviewOverride,
+                    globalDefault: globalShowsMediaPreviews,
+                    globalLabel: globalShowsMediaPreviews ? "On" : "Off"
                 )
                 .padding(.leading, 8)
-                .onChange(of: overrides.showMediaPreviews) { persist() }
 
                 Divider()
 
@@ -130,10 +160,13 @@ struct InspectorBehaviorTab: View {
 
     private var resetSection: some View {
         Group {
-            if !overrides.isEmpty {
+            if !overrides.isEmpty || roomMediaPreviews != nil {
                 Button("Restore All Defaults", systemImage: "arrow.uturn.backward") {
                     overrides = RoomBehaviorOverrides()
                     persist()
+                    if roomMediaPreviews != nil {
+                        setMediaPreviewOverride(nil)
+                    }
                 }
                 .controlSize(.small)
                 .foregroundStyle(.secondary)
@@ -145,6 +178,16 @@ struct InspectorBehaviorTab: View {
 
     private func persist() {
         store.setOverrides(overrides, for: roomId)
+    }
+
+    private func setMediaPreviewOverride(_ show: Bool?) {
+        Task {
+            do {
+                try await client.setMediaPreviews(show.map { $0 ? .on : .off }, roomId: roomId)
+            } catch {
+                client.errorReporter.report(.mediaPreviewSettingFailed(error.localizedDescription))
+            }
+        }
     }
 }
 
