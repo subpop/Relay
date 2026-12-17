@@ -19,6 +19,10 @@ import os
 import ScreenCaptureKit
 import Synchronization
 
+/// Screen capture on Instruments' os_signpost track, beside the call's.
+private nonisolated let screenShareSignposter = OSSignposter(
+    subsystem: "app.subpop.Relay.performance", category: "Calls")
+
 /// Shares a display, window or app into a call.
 ///
 /// Presents the system content-sharing picker (the one FaceTime uses),
@@ -71,6 +75,9 @@ final class ScreenShareController: NSObject {
     /// `CancellationError` if the user closes the picker without choosing.
     func start() async throws -> LocalVideoTrack {
         let filter = try await pickContent()
+        let signpost = screenShareSignposter.beginInterval(
+            "Start Screen Capture", id: screenShareSignposter.makeSignpostID())
+        defer { screenShareSignposter.endInterval("Start Screen Capture", signpost) }
         let size = Self.captureSize(
             contentRect: filter.contentRect, scale: CGFloat(filter.pointPixelScale))
         let track: LocalVideoTrack
@@ -368,6 +375,7 @@ nonisolated private final class ScreenFrameSink: NSObject, SCStreamOutput, Senda
             return (capturer, frame)
         }
         if let (capturer, frame) = resend {
+            screenShareSignposter.emitEvent("Idle Frame Resend")
             capturer.capture(frame.buffer)
         }
     }

@@ -33,15 +33,57 @@ import Synchronization
 /// dispatches callbacks onto the main actor via `Task { @MainActor in … }`
 /// so that UI state mutations are always performed on the correct actor
 /// without requiring LiveKit itself to be `@MainActor`-aware.
+/// Call activity for Instruments' os_signpost track, to line energy and
+/// CPU use up with what the call was doing: state intervals (call active,
+/// camera, screen share, captions, Presenter Overlay), operation intervals
+/// (connect, rejoin, publishing), and events on hot paths.
+private nonisolated let callSignposter = OSSignposter(
+    subsystem: "app.subpop.Relay.performance", category: "Calls")
+
+/// A signpost interval that spans for as long as a state holds.
+private struct SignpostSpan {
+    private let name: StaticString
+    private var state: OSSignpostIntervalState?
+
+    init(_ name: StaticString) {
+        self.name = name
+    }
+
+    mutating func set(_ isActive: Bool) {
+        if isActive, state == nil {
+            state = callSignposter.beginInterval(name, id: callSignposter.makeSignpostID())
+        } else if !isActive, let state {
+            callSignposter.endInterval(name, state)
+            self.state = nil
+        }
+    }
+}
+
 @Observable
 @MainActor
 final class CallViewModel: CallViewModelProtocol {
-    private(set) var state: CallState = .idle
+    private(set) var state: CallState = .idle {
+        didSet { callActiveSpan.set(state == .connected) }
+    }
     private(set) var participants: [CallParticipant] = []
-    private(set) var isLocalCameraEnabled: Bool = false
+    private(set) var isLocalCameraEnabled: Bool = false {
+        didSet { cameraSpan.set(isLocalCameraEnabled) }
+    }
     private(set) var isLocalMicrophoneEnabled: Bool = false
-    private(set) var isLocalScreenShareEnabled: Bool = false
-    private(set) var isPresenterOverlayOn: Bool = false
+    private(set) var isLocalScreenShareEnabled: Bool = false {
+        didSet { screenShareSpan.set(isLocalScreenShareEnabled) }
+    }
+    private(set) var isPresenterOverlayOn: Bool = false {
+        didSet { presenterOverlaySpan.set(isPresenterOverlayOn) }
+    }
+
+    // MARK: - Signposts
+
+    @ObservationIgnored private var callActiveSpan = SignpostSpan("Call Active")
+    @ObservationIgnored private var cameraSpan = SignpostSpan("Camera On")
+    @ObservationIgnored private var screenShareSpan = SignpostSpan("Screen Sharing")
+    @ObservationIgnored private var presenterOverlaySpan = SignpostSpan("Presenter Overlay")
+    @ObservationIgnored private var captionsSpan = SignpostSpan("Captions On")
     private(set) var localParticipantID: String?
     /// Human-readable label for the current step inside `.connecting`.
     /// Updated as the connect path moves through LiveKit attach, key
@@ -50,7 +92,10 @@ final class CallViewModel: CallViewModelProtocol {
     private(set) var connectingPhase: String?
     /// Incremented whenever video tracks change, triggering SwiftUI to
     /// re-evaluate `videoContent(for:)` and pick up new or removed tracks.
-    private(set) var videoTrackRevision: UInt = 0
+    private(set) var videoTrackRevision: UInt = 0 {
+        // Each bump re-renders the call's video views.
+        didSet { callSignposter.emitEvent("Video Track Revision") }
+    }
 
     /// Camera inputs available to the system, for the in-call picker.
     private(set) var availableCameras: [CameraDevice] = []
@@ -204,7 +249,9 @@ final class CallViewModel: CallViewModelProtocol {
 
     // MARK: - Live Captions
 
-    private(set) var isCaptionsEnabled: Bool = false
+    private(set) var isCaptionsEnabled: Bool = false {
+        didSet { captionsSpan.set(isCaptionsEnabled) }
+    }
     private(set) var captions: [String: String] = [:]
 
     /// Active caption transcribers keyed by participant identity. Created
@@ -365,6 +412,8 @@ final class CallViewModel: CallViewModelProtocol {
     // MARK: - CallViewModelProtocol
 
     func connect() async throws {
+        let signpost = callSignposter.beginInterval("Connect", id: callSignposter.makeSignpostID())
+        defer { callSignposter.endInterval("Connect", signpost) }
         state = .connecting
         connectingPhase = String(localized: "Joining call…")
         RelayLog.calls.info(
@@ -631,6 +680,8 @@ final class CallViewModel: CallViewModelProtocol {
     /// again through the coordinator, reconnect LiveKit with the new
     /// token, and restore the user's microphone and camera.
     private func rejoinOnce() async throws {
+        let signpost = callSignposter.beginInterval("Rejoin", id: callSignposter.makeSignpostID())
+        defer { callSignposter.endInterval("Rejoin", signpost) }
         let subscriptions = Array(subscriptionRooms.values)
         subscriptionRooms.removeAll()
         subscriptionKeyProviders.removeAll()
@@ -734,6 +785,9 @@ final class CallViewModel: CallViewModelProtocol {
     /// leave SFUs no one publishes on any more.
     private func reconcileSubscriptions() async {
         guard let snapshot, room.connectionState == .connected, let delegate else { return }
+        let signpost = callSignposter.beginInterval(
+            "Reconcile Subscriptions", id: callSignposter.makeSignpostID())
+        defer { callSignposter.endInterval("Reconcile Subscriptions", signpost) }
         let wanted = Dictionary(
             snapshot.connections.filter { !$0.isPublishing }.map { ($0.sfu.url, $0) },
             uniquingKeysWith: { first, _ in first })
@@ -980,6 +1034,9 @@ final class CallViewModel: CallViewModelProtocol {
     private func publishingVideo<Result>(
         isScreenShare: Bool, cameraBitrate: Int? = nil, _ publish: (VideoPublishOptions) async throws -> Result
     ) async throws -> Result {
+        let signpost = callSignposter.beginInterval(
+            "Publish Video", id: callSignposter.makeSignpostID(), "screenShare=\(isScreenShare)")
+        defer { callSignposter.endInterval("Publish Video", signpost) }
         let options = Self.videoPublishOptions(isScreenShare: isScreenShare, cameraBitrate: cameraBitrate)
         do {
             return try await publish(options)
@@ -1344,6 +1401,7 @@ final class CallViewModel: CallViewModelProtocol {
         }
         captionStates[participantId] = state
         captions[participantId] = state.displayText
+        callSignposter.emitEvent("Caption Update")
 
         // Idle-based fade with Netflix-style reading-rate scaling. Reset
         // on every update (volatile OR final). The hold time after the
@@ -1449,6 +1507,9 @@ final class CallViewModel: CallViewModelProtocol {
     ///   to trigger video view updates. Pass `false` for cosmetic-only changes
     ///   (e.g. speaking indicators) to avoid disrupting the video renderer.
     fileprivate func syncParticipants(trackChanged: Bool = false) {
+        let signpost = callSignposter.beginInterval(
+            "Sync Participants", id: callSignposter.makeSignpostID(), "trackChanged=\(trackChanged)")
+        defer { callSignposter.endInterval("Sync Participants", signpost) }
         if trackChanged { videoTrackRevision += 1 }
 
         // A member subscribing on our SFU also appears there without
@@ -1551,6 +1612,7 @@ final class CallViewModel: CallViewModelProtocol {
             simulcastStatistics: [VideoCodec: TrackStatistics]
         ) {
             guard track.kind == .video else { return }
+            callSignposter.emitEvent("Video Statistics")
             let isDue = statisticsLoggedAt.withLock { loggedAt in
                 let now = ContinuousClock.now
                 guard loggedAt[ObjectIdentifier(track)].map({ $0.duration(to: now) >= .seconds(10) }) ?? true
@@ -1751,6 +1813,7 @@ final class CallViewModel: CallViewModelProtocol {
         }
 
         func room(_ room: LiveKit.Room, didUpdateSpeakingParticipants participants: [Participant]) {
+            callSignposter.emitEvent("Speaking Update", "speakers=\(participants.count)")
             Task { @MainActor [weak viewModel] in
                 // Speaking state is cosmetic — don't bump videoTrackRevision
                 // to avoid disrupting the video renderer.
