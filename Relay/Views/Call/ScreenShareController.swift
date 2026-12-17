@@ -56,7 +56,6 @@ final class ScreenShareController: NSObject {
     private var stream: SCStream?
     /// The picker selection ``start()`` is waiting for.
     private var selection: CheckedContinuation<SCContentFilter, any Error>?
-    private var idleResendTask: Task<Void, Never>?
 
     /// Frames per second captured and sent.
     nonisolated static let frameRate = 30
@@ -99,7 +98,6 @@ final class ScreenShareController: NSObject {
             await stop()
             throw error
         }
-        startIdleResend()
         RelayLog.calls.info(
             "Screen capture started \(Int(size.width), privacy: .public)x\(Int(size.height), privacy: .public)")
         return track
@@ -120,8 +118,6 @@ final class ScreenShareController: NSObject {
 
     /// Stops capturing. Safe to call more than once.
     func stop() async {
-        idleResendTask?.cancel()
-        idleResendTask = nil
         selection?.resume(throwing: CancellationError())
         selection = nil
         sink.detach()
@@ -230,18 +226,6 @@ final class ScreenShareController: NSObject {
         try await sink.firstFrame()
     }
 
-    /// ScreenCaptureKit sends no frames while nothing on screen changes;
-    /// resend the last one so receivers don't see the share stall.
-    private func startIdleResend() {
-        let sink = sink
-        idleResendTask = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
-                sink.resendIfIdle(after: .seconds(1))
-            }
-        }
-    }
-
     private func captureStopped(_ error: any Error) {
         guard stream != nil else { return }
         RelayLog.calls.info("Screen capture stopped: \(error.localizedDescription, privacy: .public)")
@@ -312,15 +296,14 @@ nonisolated private final class ScreenFrameSink: NSObject, SCStreamOutput, Senda
 
     private struct State {
         var capturer: BufferCapturer?
-        /// The last complete frame, resent while the screen is idle.
+        /// The last complete frame, for a replacement track's first frame.
         var lastFrame: Frame?
-        var lastFrameAt: ContinuousClock.Instant?
         var hasFrame = false
         var firstFrame: CheckedContinuation<Void, any Error>?
     }
 
     /// A captured pixel buffer. They're immutable once captured, so one
-    /// can be shared with the idle resend.
+    /// can be handed to a replacement track.
     private struct Frame: @unchecked Sendable {
         let buffer: CVPixelBuffer
     }
@@ -366,20 +349,6 @@ nonisolated private final class ScreenFrameSink: NSObject, SCStreamOutput, Senda
         pending?.resume(throwing: error)
     }
 
-    func resendIfIdle(after interval: Duration) {
-        let resend = state.withLock { state -> (BufferCapturer, Frame)? in
-            guard let capturer = state.capturer, let frame = state.lastFrame,
-                  let lastFrameAt = state.lastFrameAt, lastFrameAt.duration(to: .now) >= interval
-            else { return nil }
-            state.lastFrameAt = .now
-            return (capturer, frame)
-        }
-        if let (capturer, frame) = resend {
-            screenShareSignposter.emitEvent("Idle Frame Resend")
-            capturer.capture(frame.buffer)
-        }
-    }
-
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard sampleBuffer.isValid else { return }
         switch type {
@@ -405,13 +374,11 @@ nonisolated private final class ScreenFrameSink: NSObject, SCStreamOutput, Senda
         let stored = Frame(buffer: frame)
         let (capturer, firstFrame) = state.withLock { state in
             state.lastFrame = stored
-            state.lastFrameAt = .now
             state.hasFrame = true
             let firstFrame = state.firstFrame
             state.firstFrame = nil
             return (state.capturer, firstFrame)
         }
-        // Timestamped on capture, like the idle resends, so they share a clock.
         capturer?.capture(stored.buffer)
         firstFrame?.resume()
     }
