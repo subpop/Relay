@@ -30,6 +30,8 @@ enum CallState: Sendable, Equatable {
     /// The call ended for a reason worth showing, such as the person
     /// rung declining or not answering.
     case ended(String)
+    /// We left because the Mac went to sleep; the user can rejoin.
+    case leftForSleep
 }
 
 /// A snapshot of one video feed in a call: a participant's camera, or a

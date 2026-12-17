@@ -146,6 +146,8 @@ struct CallView: View {
     // transaction and eventually the "more Update Constraints in Window
     // passes than there are views" fault.
     let viewModel: any CallViewModelProtocol
+    /// Joins the call again after ``CallState/leftForSleep``.
+    var onRejoin: () -> Void = {}
     var onDismiss: () -> Void
 
     /// Connecting-phase label that has stuck around long enough to be
@@ -217,6 +219,15 @@ struct CallView: View {
                     systemImage: "phone.down.fill",
                     isError: false,
                     detail: message
+                )
+
+            case .leftForSleep:
+                endedOverlay(
+                    title: "Call Ended",
+                    systemImage: "moon.fill",
+                    isError: false,
+                    detail: String(localized: "You left the call when your Mac went to sleep."),
+                    onRejoin: onRejoin
                 )
             }
 
@@ -975,10 +986,14 @@ struct CallView: View {
     // MARK: - Failed Overlay
     //
     // Clean endings auto-close via `.disconnected` in `body`. This overlay
-    // is only used for failures so the user sees the error before dismissing.
+    // is for endings worth explaining (failures, declined calls, sleep), so
+    // the user reads why before dismissing or rejoining.
 
     @ViewBuilder
-    private func endedOverlay(title: String, systemImage: String, isError: Bool, detail: String? = nil) -> some View {
+    private func endedOverlay(
+        title: String, systemImage: String, isError: Bool, detail: String? = nil,
+        onRejoin: (() -> Void)? = nil
+    ) -> some View {
         VStack(spacing: 16) {
             Spacer()
             Image(systemName: systemImage)
@@ -994,10 +1009,20 @@ struct CallView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
             }
-            Button("Dismiss") { onDismiss() }
-                .buttonStyle(.borderedProminent)
-                .tint(isError ? .red : .accentColor)
+            if let onRejoin {
+                HStack {
+                    Button("Close") { onDismiss() }
+                    Button("Rejoin", action: onRejoin)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                }
                 .padding(.top, 4)
+            } else {
+                Button("Dismiss") { onDismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(isError ? .red : .accentColor)
+                    .padding(.top, 4)
+            }
             Spacer()
         }
     }

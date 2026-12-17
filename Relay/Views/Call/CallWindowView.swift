@@ -24,6 +24,8 @@ final class CallManager {
     var activeCallViewModel: (any CallViewModelProtocol)?
     var isPreparingCredentials: Bool = false
     var callRoomId: String?
+    /// The media the current call was started with, for rejoining it.
+    @ObservationIgnored private var callIntent: CallApplication.Intent?
     /// A hang-up still finishing after its window closed. A new call
     /// waits for it, so its leave lands before the next join.
     @ObservationIgnored private var endingCall: Task<Void, Never>?
@@ -49,6 +51,7 @@ final class CallManager {
         guard !hasActiveCall, !isPreparingCredentials else { return }
         isPreparingCredentials = true
         callRoomId = roomId
+        callIntent = intent
         await endingCall?.value
         do {
             let viewModel = try await client.prepareCall(roomId: roomId, intent: intent)
@@ -63,6 +66,27 @@ final class CallManager {
             // Hung up while joining; the hang-up already ended the call.
         } catch {
             errorReporter.report(.callFailed(error.localizedDescription))
+            await endCall()
+        }
+    }
+
+    /// Joins the current call's room again in the same window, after the
+    /// call was left (for example when the Mac went to sleep).
+    func rejoinCall() async {
+        guard let client, let callRoomId, let callIntent, activeCallViewModel != nil,
+              !isPreparingCredentials
+        else { return }
+        isPreparingCredentials = true
+        await endingCall?.value
+        do {
+            let viewModel = try await client.prepareCall(roomId: callRoomId, intent: callIntent)
+            activeCallViewModel = viewModel
+            isPreparingCredentials = false
+            try await viewModel.connect()
+        } catch is CancellationError {
+            // Hung up while joining; the hang-up already ended the call.
+        } catch {
+            client.errorReporter.report(.callFailed(error.localizedDescription))
             await endCall()
         }
     }
@@ -90,6 +114,7 @@ final class CallManager {
             activeCallViewModel = nil
             isPreparingCredentials = false
             callRoomId = nil
+            callIntent = nil
         }
     }
 }
@@ -119,11 +144,14 @@ struct CallWindowView: View {
     var body: some View {
         Group {
             if let viewModel = callManager.activeCallViewModel {
-                CallView(viewModel: viewModel) {
-                    // Only tear down state — the onChange handler below is the
-                    // single dismiss path once hasActiveCall becomes false.
-                    Task { await callManager.endCall() }
-                }
+                CallView(
+                    viewModel: viewModel,
+                    onRejoin: { Task { await callManager.rejoinCall() } },
+                    onDismiss: {
+                        // Only tear down state — the onChange handler below is the
+                        // single dismiss path once hasActiveCall becomes false.
+                        Task { await callManager.endCall() }
+                    })
             } else {
                 // No active call — show placeholder until the window closes.
                 Color.black

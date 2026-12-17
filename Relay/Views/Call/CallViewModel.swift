@@ -195,6 +195,9 @@ final class CallViewModel: CallViewModelProtocol {
     /// before the leave is sent and the delayed leave cancelled.
     @ObservationIgnored
     private var disconnectTask: Task<Void, Never>?
+    /// Leaves the call when the Mac goes to sleep.
+    @ObservationIgnored
+    private var sleepTask: Task<Void, Never>?
     /// Matrix display name for a member's user ID.
     @ObservationIgnored
     private let displayName: @MainActor (UserId) -> String?
@@ -416,6 +419,7 @@ final class CallViewModel: CallViewModelProtocol {
         defer { callSignposter.endInterval("Connect", signpost) }
         state = .connecting
         connectingPhase = String(localized: "Joining call…")
+        watchForSleep()
         RelayLog.calls.info(
             "Connecting to call E2EE=\(self.isE2eeEnabled ? "enabled" : "disabled", privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
         )
@@ -832,6 +836,8 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     private func tearDown() async {
+        sleepTask?.cancel()
+        sleepTask = nil
         await stopScreenShare()
         eventsTask?.cancel()
         eventsTask = nil
@@ -890,7 +896,10 @@ final class CallViewModel: CallViewModelProtocol {
         // Update UI state immediately — SwiftUI re-renders to the
         // disconnected state while the awaited cleanup runs. An explained
         // ending keeps its overlay up until the user dismisses it.
-        if case .ended = state {} else { state = .disconnected }
+        switch state {
+        case .ended, .leftForSleep: break
+        default: state = .disconnected
+        }
         connectingPhase = nil
         participants = []
         isLocalCameraEnabled = false
@@ -910,6 +919,46 @@ final class CallViewModel: CallViewModelProtocol {
             await coordinator.leave()
         }
         await tearDown()
+    }
+
+    // MARK: - Sleep
+
+    /// A call can't continue through sleep, and the sleeping Mac can't
+    /// say goodbye: peers would see a frozen tile until the SFU timed us
+    /// out, and on wake the call would rejoin with the camera and
+    /// microphone on, however long the Mac slept. So leave as it goes to
+    /// sleep and let the user rejoin. This is the sleep notification, not
+    /// the lid: a Mac closed on an external display stays awake and keeps
+    /// the call.
+    private func watchForSleep() {
+        guard sleepTask == nil else { return }
+        sleepTask = Task { [weak self] in
+            let sleeps = NSWorkspace.shared.notificationCenter.notifications(
+                named: NSWorkspace.willSleepNotification)
+            for await _ in sleeps {
+                await self?.leaveForSleep()
+                break
+            }
+        }
+    }
+
+    private func leaveForSleep() async {
+        guard disconnectTask == nil, state == .connected || state == .connecting else { return }
+        RelayLog.calls.info("Leaving call: system sleep room=\(self.roomID, privacy: .private(mask: .hash))")
+        state = .leftForSleep
+        // The SFUs first: leaving is one message on sockets that are
+        // already open, and it removes our tile for everyone at once. The
+        // Matrix leave that follows needs a request the Mac may not finish
+        // before it sleeps; the delayed leave ends the membership if not.
+        // Set as the hang-up at once, so a join in flight sees one.
+        let subscriptions = Array(subscriptionRooms.values)
+        let task = Task {
+            for subscription in subscriptions { await subscription.disconnect() }
+            await room.disconnect()
+            await performDisconnect()
+        }
+        disconnectTask = task
+        await task.value
     }
 
     /// Runs `work` and returns when it completes or after `seconds`,
