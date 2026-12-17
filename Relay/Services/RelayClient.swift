@@ -1940,6 +1940,13 @@ final class RelayClient {
             global: globalMediaPreviewConfig, room: roomMediaPreviewConfigs[roomId])
     }
 
+    /// Whether avatars show for invites. Invites have no room account data,
+    /// so only the global configuration applies.
+    var showsInviteAvatars: Bool {
+        MediaPreviewConfig.resolved(global: globalMediaPreviewConfig, room: nil)
+            .inviteAvatars == .on
+    }
+
     /// Sets the account-wide `media_previews` value.
     func setMediaPreviews(_ value: MediaPreviewConfig.MediaPreviews) async throws {
         globalMediaPreviewConfig = try await mediaService.setMediaPreviews(value, client: client)

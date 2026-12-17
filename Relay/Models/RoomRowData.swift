@@ -153,15 +153,18 @@ struct InviteRowData: Identifiable, Hashable, Sendable {
     var inviterAvatarURL: String? = nil
     var isSpace: Bool = false
 
-    static func from(room: RelayRoom) -> InviteRowData {
+    /// Row data for an invite. With `showsAvatars` false (the account's
+    /// `invite_avatars` media preview setting is off), neither the room's
+    /// nor the inviter's avatar is included.
+    static func from(room: RelayRoom, showsAvatars: Bool) -> InviteRowData {
         InviteRowData(
             roomId: room.roomId.value,
             name: room.displayName,
             topic: room.topic,
-            avatarURL: room.presentingAvatarURL?.value,
+            avatarURL: showsAvatars ? room.presentingAvatarURL?.value : nil,
             inviterName: room.inviterName,
             inviterUserId: room.inviterId?.value,
-            inviterAvatarURL: room.inviterAvatarURL?.value,
+            inviterAvatarURL: showsAvatars ? room.inviterAvatarURL?.value : nil,
             isSpace: room.isSpace)
     }
 }
