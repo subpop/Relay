@@ -484,7 +484,7 @@ struct MainView: View {
     /// Inline invite card. The full room preview returns with the
     /// directory UI.
     private func inviteCard(for room: RelayRoom) -> some View {
-        let invite = InviteRowData.from(room: room)
+        let invite = InviteRowData.from(room: room, showsAvatars: client.showsInviteAvatars)
         let isDirectInvite =
             room.localUserId.flatMap { room.memberDetails[$0]?.isDirect } == true
             || invite.inviterUserId == invite.name

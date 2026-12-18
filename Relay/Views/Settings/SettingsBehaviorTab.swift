@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import MatrixKit
 import SwiftUI
 
 /// The Behavior tab of the Settings window, providing toggles and pickers for
@@ -19,7 +20,6 @@ import SwiftUI
 struct SettingsBehaviorTab: View {
     @AppStorage("safety.sendReadReceipts") private var sendReadReceipts = true
     @AppStorage("safety.sendTypingNotifications") private var sendTypingNotifications = true
-    @AppStorage("safety.mediaPreviewMode") private var mediaPreviewMode = MediaPreviewMode.privateOnly
     @AppStorage("behavior.showURLPreviews") private var showURLPreviews = true
     @AppStorage("behavior.includeURLPreviewThumbnails") private var includeURLPreviewThumbnails = true
     @State private var excludedDomains = LinkPreviewSkipList.domains()
@@ -29,6 +29,22 @@ struct SettingsBehaviorTab: View {
     @AppStorage("behavior.showMembershipEvents") private var showMembershipEvents = true
     @AppStorage("behavior.showStateEvents") private var showStateEvents = true
     @AppStorage("analytics.giphy.optIn") private var giphyAnalyticsOptIn = false
+    @Environment(RelayClient.self) private var client
+
+    /// The account-wide media preview setting, stored in account data.
+    private var mediaPreviews: Binding<MediaPreviewConfig.MediaPreviews> {
+        Binding(
+            get: { MediaPreviewConfig.resolved(global: client.globalMediaPreviewConfig, room: nil).mediaPreviews },
+            set: { value in
+                Task {
+                    do {
+                        try await client.setMediaPreviews(value)
+                    } catch {
+                        client.errorReporter.report(.mediaPreviewSettingFailed(error.localizedDescription))
+                    }
+                }
+            })
+    }
 
     var body: some View {
         Form {
@@ -111,15 +127,15 @@ struct SettingsBehaviorTab: View {
                     }
                 }
 
-                Picker("Show Media Previews In", selection: $mediaPreviewMode) {
-                    ForEach(MediaPreviewMode.allCases, id: \.self) { mode in
+                Picker("Show Media Previews In", selection: mediaPreviews) {
+                    ForEach([MediaPreviewConfig.MediaPreviews.on, .private, .off], id: \.self) { mode in
                         Text(mode.label).tag(mode)
                     }
                 }
                 .pickerStyle(.radioGroup)
             } header: {
                 Text("Media")
-                Text("Hidden previews can always be revealed by clicking on the media.")
+                Text("Private rooms are rooms you need an invitation or approval to join. This setting is shared with your other Matrix apps. Hidden previews can always be revealed by clicking on the media.")
             }
         }
         .formStyle(.grouped)
@@ -158,14 +174,12 @@ enum GIFAnimationMode: String, CaseIterable {
 
 // MARK: - Media Preview Mode
 
-enum MediaPreviewMode: String, CaseIterable {
-    case allRooms
-    case privateOnly
-
-    var label: String {
+extension MediaPreviewConfig.MediaPreviews {
+    var label: LocalizedStringKey {
         switch self {
-        case .allRooms: "All rooms"
-        case .privateOnly: "Private rooms only"
+        case .on: "All rooms"
+        case .private: "Private rooms only"
+        case .off: "No rooms"
         }
     }
 }

@@ -500,7 +500,8 @@ extension RoomListView {
 extension RoomListView {
     /// Rooms with a pending invitation, shown at the top of the sidebar.
     fileprivate var pendingInvites: [InviteRowData] {
-        client.invitedRooms.map(InviteRowData.from)
+        let showsAvatars = client.showsInviteAvatars
+        return client.invitedRooms.map { InviteRowData.from(room: $0, showsAvatars: showsAvatars) }
     }
 
     private static let perfSignposter = OSSignposter(

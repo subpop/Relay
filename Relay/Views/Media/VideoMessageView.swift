@@ -63,7 +63,6 @@ struct VideoMessageView: View {
     @State private var isLoadingPlayback = false
     @State private var quickLookURL: URL?
     @State private var isLoadingMedia = false
-    @State private var isRevealed = false
     @State private var cachedVideoFileURL: URL?
     /// Why the video couldn't be loaded, set when QuickLook fell back to
     /// presenting the thumbnail.
@@ -84,6 +83,11 @@ struct VideoMessageView: View {
         return TimeInterval(ms) / 1000
     }
 
+    /// Whether the user revealed this media while previews were hidden.
+    private var isRevealed: Bool {
+        download.map { RevealedMediaStore.shared.isRevealed($0.mxcURL) } ?? false
+    }
+
     private var shouldShow: Bool { autoReveal || isRevealed }
 
     private var interactionGesture: some Gesture {
@@ -94,7 +98,7 @@ struct VideoMessageView: View {
 
     private func handleSingleClick() {
         guard shouldShow else {
-            isRevealed = true
+            if let download { RevealedMediaStore.shared.reveal(download.mxcURL) }
             return
         }
         guard player == nil, !isLoadingPlayback else { return }
@@ -111,7 +115,7 @@ struct VideoMessageView: View {
 
     private func handleDoubleClick() {
         guard shouldShow else {
-            isRevealed = true
+            if let download { RevealedMediaStore.shared.reveal(download.mxcURL) }
             return
         }
         guard player == nil, !isLoadingPlayback else { return }

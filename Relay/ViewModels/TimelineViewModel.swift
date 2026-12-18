@@ -194,7 +194,7 @@ final class TimelineViewModel {
     var messages: [ObservableTimelineEvent] { events }
 
     /// Whether the room is a direct chat (drives media auto-reveal).
-    var isDirectRoom: Bool { client.storedRoom(roomID)?.presentsAsDirect ?? false }
+    var joinRule: String? { client.storedRoom(roomID)?.joinRule }
 
     /// The ID of the room that replaces this one, if tombstoned.
     var successorRoomId: String? { client.storedRoom(roomID)?.successorRoomId }

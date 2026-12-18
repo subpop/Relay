@@ -22,7 +22,8 @@ struct RoomBehaviorOverrides: Codable, Equatable {
     /// Override for GIF animation behavior. `nil` uses the global default.
     var animateGIFs: String?
 
-    /// Override for showing media previews. `nil` uses the global default.
+    /// A media preview override from before the setting moved to room
+    /// `m.media_preview_config` account data. Only read to migrate it.
     var showMediaPreviews: Bool?
 
     /// Override for showing URL link previews. `nil` uses the global default.
@@ -72,6 +73,21 @@ final class RoomBehaviorStore {
             cache[roomId] = overrides
         }
         save()
+    }
+
+    /// Removes every local media preview override, returning them by room
+    /// ID for migration to room account data.
+    func takeMediaPreviewOverrides() -> [String: Bool] {
+        var taken: [String: Bool] = [:]
+        for (roomId, overrides) in cache {
+            guard let value = overrides.showMediaPreviews else { continue }
+            taken[roomId] = value
+            var updated = overrides
+            updated.showMediaPreviews = nil
+            cache[roomId] = updated.isEmpty ? nil : updated
+        }
+        if !taken.isEmpty { save() }
+        return taken
     }
 
     // MARK: - Persistence

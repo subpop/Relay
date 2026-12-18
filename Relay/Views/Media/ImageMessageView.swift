@@ -81,7 +81,6 @@ struct ImageMessageView: View {
     @State private var quickLookURL: URL?
     @State private var quickLookURLs: [URL] = []
     @State private var isLoadingFullImage = false
-    @State private var isRevealed = false
     /// Why the full-size image couldn't be loaded, set when QuickLook fell
     /// back to presenting the thumbnail.
     @State private var fullSizeError: String?
@@ -118,6 +117,11 @@ struct ImageMessageView: View {
         }
     }
 
+    /// Whether the user revealed this media while previews were hidden.
+    private var isRevealed: Bool {
+        download.map { RevealedMediaStore.shared.isRevealed($0.mxcURL) } ?? false
+    }
+
     private var shouldShow: Bool { autoReveal || isRevealed }
 
     private var imageInteractionGesture: some Gesture {
@@ -128,7 +132,7 @@ struct ImageMessageView: View {
 
     private func handleSingleClick() {
         guard shouldShow else {
-            isRevealed = true
+            if let download { RevealedMediaStore.shared.reveal(download.mxcURL) }
             return
         }
         guard !isSticker else { return }
@@ -146,7 +150,7 @@ struct ImageMessageView: View {
 
     private func handleDoubleClick() {
         guard shouldShow else {
-            isRevealed = true
+            if let download { RevealedMediaStore.shared.reveal(download.mxcURL) }
             return
         }
         guard !isSticker else { return }
