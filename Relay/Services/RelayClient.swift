@@ -357,6 +357,7 @@ final class RelayClient {
     @ObservationIgnored private var verificationService: RelayVerificationService?
     @ObservationIgnored private let roomStore = RelayRoomStore()
     @ObservationIgnored private var roomOperations: RelayRoomOperations?
+    @ObservationIgnored private var callService: RelayCallService?
     var storeWriter: MatrixStoreWriter? { roomStore.writer }
     var storeReader: MatrixStoreReader? { roomStore.reader }
     /// Rooms whose stored image packs were reconciled with server state this session.
@@ -390,6 +391,43 @@ final class RelayClient {
     /// traffic. Observed separately from `roomRevisions` so typing
     /// storms don't trigger full timeline re-renders.
     var typingRevisions: [String: UInt64] = [:]
+    /// Per-room revision counters for what call availability depends on:
+    /// the room's `m.rtc.slot`, power levels, encryption, the user's
+    /// membership, and call memberships. The Call button and the
+    /// inspector's Calls setting observe this rather than `roomRevisions`,
+    /// so messages and receipts don't re-evaluate calls.
+    var callStateRevisions: [String: UInt64] = [:]
+    /// Bumped when the homeserver's MatrixRTC support verdict changes.
+    var rtcSupportRevision: UInt64 = 0
+    /// The call invite ringing the user, if any: the most recent of
+    /// ``activeRings``.
+    var incomingRing: IncomingRing? { activeRings.values.max { $0.expiresAt < $1.expiresAt } }
+    /// Invites ringing the user, by room (MSC4075). Rebuilt for a room when
+    /// its call state changes and when its earliest invite expires.
+    private(set) var activeRings: [RoomId: IncomingRing] = [:]
+    /// Invites the user declined or accepted here, hidden before the echo
+    /// of their decline or membership arrives.
+    @ObservationIgnored private var declinedRingIds: Set<EventId> = []
+    @ObservationIgnored private var ringExpiryTask: Task<Void, Never>?
+    /// Invites this client sent, by room: hanging up withdraws them, and
+    /// a call nobody answers ends when they're declined or expire.
+    @ObservationIgnored private var sentInvites: [RoomId: SentInvite] = [:]
+    /// The presence to restore when the Focus that set the user
+    /// unavailable ends; non-nil while a Focus is shown on Matrix.
+    @ObservationIgnored private var presenceBeforeFocus: UserPresence?
+    /// The live call's view model, told when its invite goes unanswered.
+    @ObservationIgnored private weak var activeCallViewModel: CallViewModel?
+
+    /// An invite this client sent for a call it started.
+    private struct SentInvite {
+        var slotId: String
+        var eventId: EventId
+        var invitees: Set<UserId>
+        var expiresAt: Date
+        /// Someone answered, or the caller was told nobody would.
+        var isSettled = false
+        var expiryCheck: Task<Void, Never>?
+    }
     /// Secret storage for the session blob and crypto material.
     /// Injected so tests can substitute an ephemeral store: the
     /// default live keychain is shared with the running app, and a
@@ -600,6 +638,8 @@ final class RelayClient {
         verificationService?.stop()
         verificationService = nil
         roomOperations = nil
+        callService?.stop()
+        callService = nil
         authState = .loggedOut
         remoteSignOutNoticed = false
         advertisedUploadLimit = nil
@@ -624,6 +664,10 @@ final class RelayClient {
         cachedInvitedRooms = []
         roomRevisions = [:]
         typingRevisions = [:]
+        callStateRevisions = [:]
+        activeRings = [:]
+        declinedRingIds = []
+        ringExpiryTask?.cancel()
         pendingJoinedRoomHistoryBackfills = []
         for task in joinedRoomHistoryBackfillTasks.values {
             task.cancel()
@@ -1595,37 +1639,309 @@ final class RelayClient {
 
     // MARK: - Calls
 
-    /// Joins the MatrixRTC call in `roomId` and returns a LiveKit-backed
-    /// view model for it.
-    ///
-    /// Publishes our `m.call.member` state event and mints SFU credentials
-    /// before returning; the caller drives `connect(url:token:sfuServiceURL:)`
-    /// with the credentials from the join. Membership failures propagate to
-    /// the caller — most commonly M_FORBIDDEN when the room's power levels
-    /// don't let ordinary members send `m.call.member` (Relay-created rooms
-    /// set the override at creation).
-    func prepareCall(roomId: String) async throws -> CallViewModel {
-        guard let client else { throw RelayError.notLoggedIn }
+    /// Enable calls in `roomId` (see `RelayCallService.openCallSlot`).
+    func openCallSlot(roomId: String) async throws {
+        guard let callService else { throw RelayError.notLoggedIn }
         let matrixRoomId = RoomId(unchecked: roomId)
-        let session = RTCCallSession(client: client)
-        let joined: JoinedCall
+        try await callService.openCallSlot(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+        // Wake views that read the slot (Call button, inspector) now.
+        bumpRevision(matrixRoomId)
+        bumpCallState(matrixRoomId)
+    }
+
+    /// Turn calls off in `roomId` (see `RelayCallService.closeCallSlot`).
+    func closeCallSlot(roomId: String) async throws {
+        guard let callService else { throw RelayError.notLoggedIn }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        try await callService.closeCallSlot(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+        // Wake views that read the slot (Call button, inspector) now.
+        bumpRevision(matrixRoomId)
+        bumpCallState(matrixRoomId)
+    }
+
+    /// Whether calls are on in `roomId` and whether the local user may
+    /// turn them on or off (see `RelayCallService.callSetting`).
+    func callSetting(roomId: String) async -> CallSetting? {
+        await callService?.callSetting(roomId: RoomId(unchecked: roomId), reader: storeReader)
+    }
+
+    /// Whether a call can be started or joined in `roomId`, and why not
+    /// (see `RelayCallService.callAvailability`).
+    func callAvailability(roomId: String) async -> RTCCallAvailability {
+        guard let callService else { return .serverUnsupported }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        return await callService.callAvailability(
+            roomId: matrixRoomId, reader: storeReader,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
+    /// Who is already in `roomId`'s call, as the Call button's join
+    /// choice (see `RelayCallService.callJoinChoice`).
+    func callJoinChoice(roomId: String) async -> CallJoinChoice {
+        guard let callService else { return CallJoinChoice(memberIntents: []) }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        return await callService.callJoinChoice(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
+    // MARK: - Focus Status
+
+    /// Whether a Focus with Relay's filter is on and silences incoming
+    /// calls: they don't ring, and only a notification records them.
+    private(set) var callsSilencedByFocus = false
+
+    /// Apply Relay's Focus filter (`RelayFocusFilter`): run by the system
+    /// when a Focus with it turns on or off, and at launch.
+    func applyFocusFilter(silencesCalls: Bool, showsUnavailable: Bool, statusMessage: String?) async {
+        RelayLog.calls.info(
+            "Focus filter applied silencesCalls=\(silencesCalls, privacy: .public) showsUnavailable=\(showsUnavailable, privacy: .public)")
+        callsSilencedByFocus = silencesCalls
+        await applyFocusPresence(isFocused: showsUnavailable, statusMessage: statusMessage)
+    }
+
+    /// The setting that allows sharing Focus status on Matrix. Off unless
+    /// the user turns it on in Settings.
+    nonisolated static let shareFocusStatusKey = "safety.shareFocusStatus"
+
+    /// Show the user as unavailable on Matrix while a Focus with Relay's
+    /// filter is on (`RelayFocusFilter`), and restore their presence when it
+    /// ends. Does nothing unless sharing Focus status is on.
+    func applyFocusPresence(isFocused: Bool, statusMessage: String?) async {
+        guard isFocused, UserDefaults.standard.bool(forKey: Self.shareFocusStatusKey) else {
+            await endFocusPresence()
+            return
+        }
+        guard let client, let userId = client.userId else { return }
         do {
-            joined = try await session.join(roomId: matrixRoomId)
+            if presenceBeforeFocus == nil {
+                presenceBeforeFocus = (try? await client.profile.presence(userId))
+                    ?? UserPresence(presence: .online)
+            }
+            let message = statusMessage.flatMap { $0.isEmpty ? nil : $0 }
+            try await client.profile.setPresence(userId, presence: .unavailable, statusMessage: message)
+            // Syncing would otherwise mark the user online again.
+            await client.sync.setPresence(.unavailable)
+            RelayLog.calls.info("Focus shown on Matrix: unavailable")
+        } catch {
+            RelayLog.calls.error("Focus presence failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Restore the presence a Focus replaced, e.g. when the Focus ends or
+    /// sharing Focus status is turned off.
+    func endFocusPresence() async {
+        guard let client, let userId = client.userId, let previous = presenceBeforeFocus else { return }
+        presenceBeforeFocus = nil
+        await client.sync.setPresence(nil)
+        do {
+            try await client.profile.setPresence(
+                userId, presence: previous.presence == .unavailable ? .online : previous.presence,
+                statusMessage: previous.statusMessage)
+            RelayLog.calls.info("Focus presence restored")
+        } catch {
+            RelayLog.calls.error("Focus presence restore failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    // MARK: - Ringing
+
+    /// Rebuild the ringing invites for `roomIds` from the store, then
+    /// schedule the next re-check at the earliest expiry.
+    func refreshRings(in roomIds: [RoomId]) async {
+        guard let callService else { return }
+        // Only ring for calls this homeserver can join.
+        let supported = await callService.isServerSupported()
+        let now = Date.now
+        for roomId in Set(roomIds) {
+            activeRings[roomId] = supported
+                ? storedRoom(roomId).flatMap {
+                    callService.incomingRing(in: $0, excluding: declinedRingIds, now: now)
+                }
+                : nil
+            if sentInvites[roomId] != nil, let reader = storeReader {
+                await settleSentInvite(in: roomId, reader: reader, now: now)
+            }
+        }
+        scheduleRingExpiry()
+    }
+
+    /// End the caller's call when everyone rung declined, or the invite
+    /// expired with none of them joined; stop checking once one joins.
+    private func settleSentInvite(in roomId: RoomId, reader: MatrixStoreReader, now: Date) async {
+        guard var sent = sentInvites[roomId], !sent.isSettled else { return }
+        let members = (try? reader.stickyMap(
+            roomId: roomId, type: RTCIdentifier.memberEventType, now: now)) ?? []
+        let answered = members.contains { entry in
+            guard sent.invitees.contains(entry.key.sender),
+                  let member = RTCMember(content: entry.event.content)
+            else { return false }
+            return member.membership == .join && member.slotId == sent.slotId
+        }
+        let declines = (try? reader.stickyMap(
+            roomId: roomId, type: RTCRinging.declineEventType, now: now)) ?? []
+        let declinedBy = Set(declines.compactMap { entry in
+            RTCDecline.declinedInvite(in: entry.event.content) == sent.eventId ? entry.key.sender : nil
+        })
+        let message: String?
+        if answered {
+            message = nil
+        } else if sent.invitees.isSubset(of: declinedBy) {
+            message = sent.invitees.count == 1
+                ? String(
+                    localized: "\(inviteeName(sent, in: roomId)) declined the call.",
+                    comment: "Call window: the person rung declined; the placeholder is their name")
+                : String(localized: "Everyone you called declined.", comment: "Call window: every person rung declined")
+        } else if now >= sent.expiresAt {
+            message = sent.invitees.count == 1
+                ? String(
+                    localized: "\(inviteeName(sent, in: roomId)) didn't answer.",
+                    comment: "Call window: the person rung didn't answer in time; the placeholder is their name")
+                : String(localized: "No one answered.", comment: "Call window: nobody rung answered in time")
+        } else {
+            return
+        }
+        sent.isSettled = true
+        sent.expiryCheck?.cancel()
+        sentInvites[roomId] = sent
+        guard let message, callService?.activeCallRoomId == roomId else { return }
+        await activeCallViewModel?.endUnansweredCall(message)
+    }
+
+    private func inviteeName(_ sent: SentInvite, in roomId: RoomId) -> String {
+        guard let invitee = sent.invitees.first else { return "" }
+        return storedRoom(roomId)?.memberDetails[invitee]?.displayname ?? invitee.value
+    }
+
+    /// Re-check the rooms that are ringing when the first invite expires.
+    private func scheduleRingExpiry() {
+        ringExpiryTask?.cancel()
+        guard let next = activeRings.values.map(\.expiresAt).min() else { return }
+        let rooms = Array(activeRings.keys)
+        ringExpiryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow) + 0.1))
+            guard !Task.isCancelled else { return }
+            await self?.refreshRings(in: rooms)
+        }
+    }
+
+    /// Decline `ring` (MSC4075) and stop it ringing here at once.
+    func declineRing(_ ring: IncomingRing) async {
+        declinedRingIds.insert(ring.id)
+        activeRings[ring.roomId] = nil
+        scheduleRingExpiry()
+        guard let client else { return }
+        do {
+            _ = try await client.sendRingingEvent(
+                roomId: ring.roomId, type: RTCRinging.declineEventType,
+                content: RTCDecline.content(declining: ring.id),
+                encrypted: storedRoom(ring.roomId)?.isEncrypted ?? false)
         } catch {
             RelayLog.calls.error(
-                "Call join failed room=\(roomId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
-            throw error
+                "Decline failed room=\(ring.roomId.value, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
         }
-        guard let userId = client.userId else { throw RelayError.notLoggedIn }
-        let deviceId = await client.session.deviceId
-        let isEncrypted = storedRoom(matrixRoomId)?.isEncrypted ?? false
-        return CallViewModel(
-            session: session,
-            joined: joined,
+    }
+
+    /// Ring the other member of a DM when starting its call with nobody
+    /// else in it. MSC4075 lets clients invite on joining a slot, but only
+    /// when no one else is joined.
+    func ringForNewCall(roomId: String, intent: CallApplication.Intent) async {
+        let matrixRoomId = RoomId(unchecked: roomId)
+        guard let client, let userId = client.userId,
+              let room = storedRoom(matrixRoomId), room.isDirect
+        else { return }
+        let others = room.memberDetails
+            .filter { $0.key != userId && $0.value.membership == .join }
+            .map(\.key).sorted { $0.value < $1.value }
+        guard !others.isEmpty, !(await callJoinChoice(roomId: roomId)).isOngoing else { return }
+        let sentAt = Date.now
+        let invite = RTCInvite(
+            slotId: CallApplication.slotId,
+            senderTimestamp: Int(sentAt.timeIntervalSince1970 * 1000),
+            mentionedUsers: others, legacyIntent: intent)
+        do {
+            let eventId = try await client.sendRingingEvent(
+                roomId: matrixRoomId, type: RTCRinging.inviteEventType,
+                content: invite.content, encrypted: room.isEncrypted)
+            let expiresAt = sentAt.addingTimeInterval(Double(invite.lifetimeMs) / 1000)
+            sentInvites[matrixRoomId] = SentInvite(
+                slotId: CallApplication.slotId, eventId: eventId, invitees: Set(others),
+                expiresAt: expiresAt,
+                expiryCheck: Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(max(0, expiresAt.timeIntervalSinceNow) + 0.5))
+                    guard !Task.isCancelled, let self, let reader = self.storeReader else { return }
+                    await self.settleSentInvite(in: matrixRoomId, reader: reader, now: .now)
+                })
+            RelayLog.calls.info(
+                "Call invite sent room=\(roomId, privacy: .private(mask: .hash)) invitees=\(others.count, privacy: .public)")
+        } catch {
+            RelayLog.calls.error(
+                "Call invite failed room=\(roomId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    /// Withdraw this client's invite for `roomId`'s call, if it sent one,
+    /// so it stops ringing for anyone who hasn't answered.
+    func withdrawCallInvite(roomId: String) async {
+        let matrixRoomId = RoomId(unchecked: roomId)
+        guard let client, let sent = sentInvites.removeValue(forKey: matrixRoomId) else { return }
+        sent.expiryCheck?.cancel()
+        let slotId = sent.slotId
+        do {
+            _ = try await client.sendRingingEvent(
+                roomId: matrixRoomId, type: RTCRinging.inviteEventType,
+                content: RTCInvite.withdrawalContent(slotId: slotId),
+                encrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+            RelayLog.calls.info("Call invite withdrawn room=\(roomId, privacy: .private(mask: .hash))")
+        } catch {
+            RelayLog.calls.error(
+                "Call invite withdrawal failed room=\(roomId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    /// Stop `ring` ringing here without telling the caller, e.g. once the
+    /// user accepts it (their membership then makes it inactive).
+    func dismissRing(_ ring: IncomingRing) {
+        declinedRingIds.insert(ring.id)
+        activeRings[ring.roomId] = nil
+        scheduleRingExpiry()
+    }
+
+    /// A view model for a MatrixRTC call in `roomId`, joining with
+    /// `intent`'s media. Joining happens in `CallViewModel.connect()`,
+    /// which subscribes to the coordinator's events before joining so no
+    /// key or snapshot is missed.
+    func prepareCall(roomId: String, intent: CallApplication.Intent) async throws -> CallViewModel {
+        guard let callService, let client, let userId = client.userId else {
+            throw RelayError.notLoggedIn
+        }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        let application = CallViewModel.initialApplication(intent: intent)
+        let coordinator = try await callService.makeCoordinator(
+            roomId: matrixRoomId, application: application,
+            refreshMembers: { [weak self] roomId in
+                await self?.refreshRoomMembers(roomId: roomId)
+            })
+        let viewModel = CallViewModel(
+            coordinator: coordinator,
+            application: application,
             roomId: roomId,
-            isRoomEncrypted: isEncrypted,
+            isRoomEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false,
             localUserId: userId.value,
-            localDeviceId: deviceId.value)
+            displayName: { [weak self] user in
+                self?.storedRoom(matrixRoomId)?.memberDetails[user]?.displayname
+            },
+            onEnd: { [weak self] in
+                self?.callService?.endCall(roomId: matrixRoomId)
+            },
+            isNetworkConnected: { [weak self] in self?.isNetworkConnected ?? true },
+            networkHealth: { [transport = client.transport] in await transport.networkHealth })
+        activeCallViewModel = viewModel
+        return viewModel
     }
 
     // MARK: - Room Administration
@@ -2392,6 +2708,10 @@ final class RelayClient {
     /// Bump one room's revision so its timeline refreshes. Used after
     /// local-only store mutations (e.g. read markers) that change
     /// rendered state without a sync delta to announce them.
+    private func bumpCallState(_ roomId: RoomId) {
+        callStateRevisions[roomId.value, default: 0] += 1
+    }
+
     func bumpRevision(_ roomId: RoomId) {
         roomRevisions[roomId.value, default: 0] += 1
     }
@@ -2403,6 +2723,9 @@ final class RelayClient {
         self.client = client
         verificationService = RelayVerificationService(client: client)
         roomOperations = RelayRoomOperations(client: client)
+        callService = RelayCallService(client: client, onSupportChange: { [weak self] in
+            self?.rtcSupportRevision += 1
+        })
         authState = .loggedIn(userId: userId)
         remoteSignOutNoticed = false
         resetActivityState()
@@ -2863,6 +3186,22 @@ final class RelayClient {
             "joined rooms \(delta.joined.count)")
         defer { syncSignposter.endInterval("handleSyncDelta", state) }
         syncStats.record(delta: delta)
+        callService?.refreshActiveCall(changedRooms: delta.joined.keys)
+        let ownUserId = client?.userId
+        var ringRooms: [RoomId] = []
+        for (roomId, joined) in delta.joined
+        where RelayCallService.touchesCallState(joined, userId: ownUserId) {
+            bumpCallState(roomId)
+            ringRooms.append(roomId)
+        }
+        for roomId in Array(delta.invited.keys) + Array(delta.left.keys) {
+            bumpCallState(roomId)
+            ringRooms.append(roomId)
+        }
+        callService?.refreshStaleSupport()
+        if !ringRooms.isEmpty {
+            Task { await refreshRings(in: ringRooms) }
+        }
         // The writer's change stream refreshes room snapshots; revisions
         // wake timelines independently of that work.
         for roomId in delta.joined.keys {
@@ -3178,6 +3517,9 @@ final class RelayClient {
             })
         {
             await typingTracker.setLocalUser(client.userId)
+            if let reader = roomStore.reader, let writer = roomStore.writer {
+                callService?.attachStore(reader: reader, writer: writer)
+            }
         }
     }
 
@@ -3379,6 +3721,7 @@ final class RelayClient {
         guard let userId = client.userId,
                MatrixStore.databaseURL(for: userId) != nil else { return }
         roomStore.reset(userId: userId)
+        callService?.detachStore()
         await typingTracker.setLocalUser(nil)
         guard self.client === client else { return }
         imagePackRefreshedRooms = []
@@ -3389,6 +3732,10 @@ final class RelayClient {
         cachedInvitedRooms = []
         roomRevisions = [:]
         typingRevisions = [:]
+        callStateRevisions = [:]
+        activeRings = [:]
+        declinedRingIds = []
+        ringExpiryTask?.cancel()
         spaceChildIds = [:]
     }
 

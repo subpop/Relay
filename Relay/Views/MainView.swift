@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import MatrixKit
+import MatrixRTC
 import OSLog
 import SwiftUI
 
@@ -36,6 +37,20 @@ struct MainView: View {
     @State private var focusedMessageId: String?
     @State private var joinRoomIdentifier: String?
     @State private var showInspector = false
+    /// Call availability for the selected room; nil while checking.
+    @State private var callAvailability: RTCCallAvailability?
+    /// The room `callAvailability` was checked for. Rechecks of the same
+    /// room keep the previous answer until the new one arrives, so room
+    /// updates don't flash the Call button through its checking state.
+    @State private var callAvailabilityRoomId: String?
+    /// Who is already in the selected room's call, for the Call button's
+    /// media choice.
+    @State private var callJoinChoice = CallJoinChoice(memberIntents: [])
+    /// The media to join with once the user confirms enabling calls.
+    @State private var pendingCallIntent: CallApplication.Intent?
+    /// Whether the Call button's explanation of why calls are unavailable
+    /// is showing.
+    @State private var isShowingCallExplanation = false
     @State private var inspectorProfile: UserProfile?
     @State private var inspectorTab: InspectorTab?
     @State private var inspectorSelectedTab: InspectorTab = .general
@@ -56,6 +71,27 @@ struct MainView: View {
                 appActions.showQuickSwitch = false
                 showQuickSwitch = true
             }
+        }
+        .onChange(of: callCommandTitles, initial: true) { _, titles in
+            appActions.callCommandTitles = titles
+        }
+        .onChange(of: appActions.requestedCallIntent) { _, intent in
+            guard let intent else { return }
+            appActions.requestedCallIntent = nil
+            guard let room = currentRoom, room.membership == .join else { return }
+            requestCall(
+                in: room, intent: intent,
+                action: CallButtonState(callAvailability, serverName: homeserverName).action)
+        }
+        .onChange(of: appActions.acceptedRing) { _, accepted in
+            guard let accepted else { return }
+            appActions.acceptedRing = nil
+            selectedRoomId = accepted.roomId.value
+            guard let room = client.storedRoom(accepted.roomId) else { return }
+            startCall(in: room, intent: accepted.intent)
+        }
+        .onDisappear {
+            appActions.callCommandTitles = nil
         }
         .onChange(of: client.shouldPresentVerificationSheet) { _, shouldPresent in
             guard shouldPresent else { return }
@@ -132,6 +168,25 @@ struct MainView: View {
                 .navigationSplitViewColumnWidth(min: 440, ideal: 540)
                 .frame(minHeight: 340)
                 .toolbar { windowToolbarContent }
+                .task(id: callAvailabilityKey) {
+                    guard let room = currentRoom, room.membership == .join else {
+                        callAvailability = nil
+                        callAvailabilityRoomId = nil
+                        return
+                    }
+                    let roomId = room.roomId.value
+                    if callAvailabilityRoomId != roomId {
+                        callAvailability = nil
+                        callAvailabilityRoomId = roomId
+                    }
+                    let availability = await client.callAvailability(roomId: roomId)
+                    callAvailability = availability
+                    // Who is in the call doesn't matter when calls can't
+                    // be made; skip reading the slot again.
+                    callJoinChoice = availability == .serverUnsupported
+                        ? CallJoinChoice(memberIntents: [])
+                        : await client.callJoinChoice(roomId: roomId)
+                }
         }
         .navigationTitle("")
         .inspector(isPresented: inspectorPresented) {
@@ -626,23 +681,119 @@ struct MainView: View {
             }
             .visibilityPriority(.high)
             ToolbarItem(placement: .primaryAction) {
-                Button("Start Call", systemImage: "phone.fill") {
-                    Task {
-                        await callManager.startCall(
-                            roomId: room.roomId.value,
-                            client: client,
-                            openWindow: openWindow,
-                            errorReporter: errorReporter)
+                let callButton = CallButtonState(callAvailability, serverName: homeserverName)
+                let choice = callJoinChoice
+                Group {
+                    if let explanation = callButton.explanation {
+                        // Calls can't be made here: clicking explains why
+                        // instead of offering media choices.
+                        Button(
+                            choice.title(for: choice.defaultIntent),
+                            systemImage: CallJoinChoice.systemImage(for: choice.defaultIntent)
+                        ) {
+                            isShowingCallExplanation = true
+                        }
+                        .popover(isPresented: $isShowingCallExplanation, arrowEdge: .bottom) {
+                            CallUnavailableView(explanation: explanation)
+                        }
+                    } else {
+                        // MSC4196 consent: the button says whether the camera
+                        // will be on; the menu offers the other choice.
+                        Menu {
+                            ForEach([CallApplication.Intent.video, .audio], id: \.self) { intent in
+                                Button(choice.title(for: intent), systemImage: CallJoinChoice.systemImage(for: intent)) {
+                                    requestCall(in: room, intent: intent, action: callButton.action)
+                                }
+                            }
+                        } label: {
+                            Label(
+                                choice.title(for: choice.defaultIntent),
+                                systemImage: CallJoinChoice.systemImage(for: choice.defaultIntent))
+                        } primaryAction: {
+                            requestCall(in: room, intent: choice.defaultIntent, action: callButton.action)
+                        }
                     }
                 }
-                .help("Start a call")
-                .disabled(callManager.hasActiveCall || callManager.isPreparingCredentials)
+                .help(callButton.action == .start ? choice.title(for: choice.defaultIntent) : callButton.help)
+                .disabled(!callButton.isEnabled
+                    || callManager.hasActiveCall || callManager.isPreparingCredentials)
+                .confirmationDialog(
+                    "Enable calls in this room?",
+                    isPresented: Binding(
+                        get: { pendingCallIntent != nil },
+                        set: { if !$0 { pendingCallIntent = nil } }),
+                    presenting: pendingCallIntent
+                ) { intent in
+                    Button("Enable Calls and Start") { enableCallsAndStart(in: room, intent: intent) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { _ in
+                    Text("Everyone in this room will be able to start and join calls.")
+                }
             }
         } else if currentRoom != nil {
             ToolbarItem(placement: .principal) {
                 toolbarTitleCapsule
             }
             .visibilityPriority(.high)
+        }
+    }
+
+    /// Re-check availability when the room changes, when something calls
+    /// depend on changes in it (slot, power levels, encryption, membership,
+    /// call members), or when the server's call support changes.
+    private var callAvailabilityKey: String? {
+        guard let id = currentRoom?.roomId.value else { return nil }
+        return "\(id)#\(client.callStateRevisions[id] ?? 0)#\(client.rtcSupportRevision)"
+    }
+
+    private func requestCall(
+        in room: RelayRoom, intent: CallApplication.Intent, action: CallButtonState.Action
+    ) {
+        switch action {
+        case .start: startCall(in: room, intent: intent)
+        case .enableThenStart: pendingCallIntent = intent
+        case .explain: isShowingCallExplanation = true
+        case .checking: break
+        }
+    }
+
+    /// The File menu's call commands for the selected room: enabled when
+    /// the Call button is, with the same titles.
+    private var callCommandTitles: CallCommandTitles? {
+        guard let room = currentRoom, room.membership == .join,
+              CallButtonState(callAvailability).isEnabled,
+              !callManager.hasActiveCall, !callManager.isPreparingCredentials
+        else { return nil }
+        return CallCommandTitles(
+            video: callJoinChoice.title(for: .video), audio: callJoinChoice.title(for: .audio))
+    }
+
+    /// The signed-in user's homeserver, named when it can't make calls.
+    private var homeserverName: String? {
+        client.userId().flatMap { UserId(unchecked: $0).serverName }
+    }
+
+    private func startCall(in room: RelayRoom, intent: CallApplication.Intent) {
+        Task {
+            await callManager.startCall(
+                roomId: room.roomId.value,
+                intent: intent,
+                client: client,
+                openWindow: openWindow,
+                errorReporter: errorReporter)
+        }
+    }
+
+    private func enableCallsAndStart(in room: RelayRoom, intent: CallApplication.Intent) {
+        Task {
+            do {
+                try await client.openCallSlot(roomId: room.roomId.value)
+                callAvailability = await client.callAvailability(roomId: room.roomId.value)
+            } catch {
+                errorReporter.report(.callFailed(error.localizedDescription))
+                return
+            }
+            startCall(in: room, intent: intent)
         }
     }
 

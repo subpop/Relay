@@ -18,17 +18,32 @@
     <h1>Make and join calls</h1>
 
     <h2>About MatrixRTC calls</h2>
-    <p>Relay uses MatrixRTC with LiveKit for audio and video calls. Calls are end-to-end encrypted in encrypted rooms. Your homeserver must have a LiveKit SFU configured to support calls.</p>
+    <p>Relay uses MatrixRTC with LiveKit for audio and video calls. Calls are end-to-end encrypted in encrypted rooms. To make calls, your homeserver must support stable MatrixRTC, including delayed events and sticky events, and have a LiveKit call server. Relay checks this automatically and rechecks it while it runs, so calls become available as soon as your homeserver is updated.</p>
 
     <h2>Start a call</h2>
     <ol>
-        <li>Click the <strong>Call</strong> button in the toolbar of any room.</li>
-        <li>A confirmation dialog appears.</li>
-        <li>The call opens in a dedicated window.</li>
+        <li>In the room's toolbar, click the <strong>Call</strong> button to start a video call. To start an audio-only call, click the arrow next to the button and choose <strong>Start Audio Call</strong>. You can also choose <strong>File &gt; Start Video Call</strong> or <strong>File &gt; Start Audio Call</strong>.</li>
+        <li>The call opens in its own window. Your camera turns on only for a video call.</li>
     </ol>
 
     <h2>Join an ongoing call</h2>
-    <p>When someone else starts a call in a room, the toolbar button changes to <strong>Join Call</strong>. Click it to join.</p>
+    <p>When people are already in a room's call, the Call button joins it. Before you join, the button shows what you'll share:</p>
+    <ul>
+        <li><strong>Join with Video:</strong> joins with your camera on.</li>
+        <li><strong>Join with Audio Only:</strong> joins with your camera off. This is the default when everyone in the call is audio-only.</li>
+    </ul>
+    <p>Click the arrow next to the button to choose the other option. You can turn your camera on or off at any time during the call.</p>
+
+    <h2>Rooms without calls enabled</h2>
+    <p>A room needs calls enabled before anyone can call in it. Rooms you create in Relay have calls enabled, except public rooms.</p>
+    <ul>
+        <li>If you're allowed to change the room's settings, clicking the Call button asks whether to enable calls. Click <strong>Enable Calls and Start</strong>. Everyone in the room can then start and join calls.</li>
+        <li>Otherwise, clicking the Call button explains that calls are off. Ask a room admin to enable them.</li>
+    </ul>
+    <p>If a room becomes encrypted after calls were enabled, its call settings need updating before calls work again. A room admin can do this by clicking the Call button.</p>
+    <h2>Turn calls on or off</h2>
+    <p>To turn calls on or off without starting one, open the room's inspector, choose the <strong>Security</strong> tab, and use <strong>Allow Calls</strong> in the Calls section. Turning calls off ends any call in progress in the room.</p>
+    <p>Who can turn calls on or off, and who can join them, is set in the <strong>Permissions</strong> tab under <strong>Calls</strong>. Until changed, turning calls on follows <strong>Change settings</strong> and joining follows <strong>Send messages</strong>.</p>
 
     <h2>Call controls</h2>
     <p>The call window has a translucent floating control bar at the bottom:</p>
@@ -41,15 +56,31 @@
     <h2>Multi-participant calls</h2>
     <p>With multiple participants, video feeds arrange in a responsive tile grid. Each participant's tile shows their video, name, and microphone status. A glow effect indicates who is currently speaking.</p>
 
+    <h2>Participant warnings</h2>
+    <p>A participant's name can show a warning symbol:</p>
+    <ul>
+        <li><strong>Yellow triangle:</strong> the participant's audio or video doesn't belong to anyone who has joined the call. They may not be who they appear to be.</li>
+        <li><strong>Orange open lock:</strong> in an encrypted call, the participant's app shares call audio and video outside end-to-end encryption, for example with a phone network. Anything you say or show can be heard or seen beyond the call.</li>
+    </ul>
+
     <h2>Connection phases</h2>
     <p>When connecting, Relay shows step indicators as it contacts the call server and sets up the media connection. This typically takes a few seconds.</p>
+    <h2>If your connection drops</h2>
+    <p>Relay keeps the call window open and recovers by itself when the network comes back. A banner at the top of the call says what's happening:</p>
+    <ul>
+        <li><strong>You're offline:</strong> your Mac has no network connection.</li>
+        <li><strong>Reconnecting to the call:</strong> the media connection is being re-established, for example after switching networks.</li>
+        <li><strong>Rejoining the call:</strong> the outage lasted long enough that the call let you go; Relay is joining again.</li>
+        <li><strong>Reconnected:</strong> the call is back.</li>
+    </ul>
+    <p>If Relay can't rejoin after several tries, the call ends with "You were disconnected from the call." Start or join it again from the room.</p>
 
     <div class="callout important">
         <p><strong class="callout-label">Important: </strong>If Relay shows a permissions error, you may need to grant microphone and camera access in System Settings &gt; Privacy &amp; Security.</p>
     </div>
 
     <div class="callout note">
-        <p><strong class="callout-label">Note: </strong>Calls require your homeserver to have MatrixRTC configured. If you see a credentials error, ask your homeserver administrator about MatrixRTC support.</p>
+        <p><strong class="callout-label">Note: </strong>If you can't call in a room, click the Call button to see why: your homeserver doesn't support calls, calls are off in the room, its call settings need updating, or you don't have permission to join calls. If your homeserver doesn't support calls yet, ask its administrator about stable MatrixRTC and a LiveKit call server. You can still change a room's call settings, and they apply to members on other homeservers.</p>
     </div>
 
     <div class="see-also">

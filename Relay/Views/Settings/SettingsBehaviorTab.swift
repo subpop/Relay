@@ -29,6 +29,8 @@ struct SettingsBehaviorTab: View {
     @AppStorage("behavior.showMembershipEvents") private var showMembershipEvents = true
     @AppStorage("behavior.showStateEvents") private var showStateEvents = true
     @AppStorage("analytics.giphy.optIn") private var giphyAnalyticsOptIn = false
+    @AppStorage(RelayClient.shareFocusStatusKey) private var shareFocusStatus = false
+    @Environment(RelayClient.self) private var client
 
     var body: some View {
         Form {
@@ -38,6 +40,14 @@ struct SettingsBehaviorTab: View {
                     Text("When disabled, Relay sends a private receipt instead: other members can't see what you've read, but unread counts stay accurate everywhere.")
                 }
                 Toggle("Send Typing Notifications", isOn: $sendTypingNotifications)
+                Toggle(isOn: $shareFocusStatus) {
+                    Text("Share Focus Status")
+                    Text("When a Focus with Relay's filter turns on, people in your rooms see you as unavailable. Add the filter in System Settings › Focus.")
+                }
+                .onChange(of: shareFocusStatus) { _, isSharing in
+                    // Stop showing a current Focus as soon as sharing is off.
+                    if !isSharing { Task { await client.endFocusPresence() } }
+                }
                 Toggle(isOn: $giphyAnalyticsOptIn) {
                     Text("Personalize GIF Search Results")
                     Text("When enabled, Relay uses an anonymous identifier to improve search results sent to GIPHY. When disabled, no identifier is sent at all.")
