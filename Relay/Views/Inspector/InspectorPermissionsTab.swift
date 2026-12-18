@@ -69,6 +69,7 @@ struct InspectorPermissionsTab: View {
                 roomDetailsGroup(current)
                 membershipGroup(current)
                 messagesGroup(current)
+                callsGroup(current)
                 advancedGroup(current)
             }
             .padding(.vertical)
@@ -166,6 +167,39 @@ struct InspectorPermissionsTab: View {
         .padding(.horizontal)
     }
 
+    // MARK: - Calls Group
+
+    private func callsGroup(_ current: RoomPowerLevelSettings) -> some View {
+        GroupBox {
+            VStack(spacing: 0) {
+                powerLevelRow(
+                    label: String(localized: "Enable calls"),
+                    info: String(localized: "The power level required to enable or disable calls in this room. Until set, this follows \"Change settings\"."),
+                    value: current.effectiveRTCSlot,
+                    onChange: { save(current, rtcSlot: $0) }
+                )
+                Divider().padding(.vertical, 4)
+                powerLevelRow(
+                    label: String(localized: "Join calls"),
+                    info: String(localized: "The power level required to join a call in this room. Until set, this follows \"Send messages\"."),
+                    value: current.effectiveRTCMember,
+                    onChange: { save(current, rtcMember: $0) }
+                )
+                if viewModel.callSetting?.homeserverSupportsCalls == false {
+                    Divider().padding(.vertical, 4)
+                    CallsUnsupportedNote()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.vertical, 2)
+        } label: {
+            Label("Calls", systemImage: "phone")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal)
+    }
+
     // MARK: - Advanced Group
 
     private func advancedGroup(_ current: RoomPowerLevelSettings) -> some View {
@@ -251,7 +285,9 @@ struct InspectorPermissionsTab: View {
         usersDefault: Int? = nil,
         roomName: Int? = nil,
         roomTopic: Int? = nil,
-        roomAvatar: Int? = nil
+        roomAvatar: Int? = nil,
+        rtcSlot: Int? = nil,
+        rtcMember: Int? = nil
     ) {
         let updated = RoomPowerLevelSettings(
             ban: ban ?? current.ban,
@@ -263,7 +299,9 @@ struct InspectorPermissionsTab: View {
             usersDefault: usersDefault ?? current.usersDefault,
             roomName: roomName ?? current.roomName,
             roomTopic: roomTopic ?? current.roomTopic,
-            roomAvatar: roomAvatar ?? current.roomAvatar
+            roomAvatar: roomAvatar ?? current.roomAvatar,
+            rtcSlot: rtcSlot ?? current.rtcSlot,
+            rtcMember: rtcMember ?? current.rtcMember
         )
         settings = updated
         isSaving = true

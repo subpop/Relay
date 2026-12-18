@@ -146,17 +146,15 @@ struct CallView: View {
     // transaction and eventually the "more Update Constraints in Window
     // passes than there are views" fault.
     let viewModel: any CallViewModelProtocol
-    var isPreparingCredentials: Bool = false
     var onDismiss: () -> Void
 
-    @State private var serverURL: String = ""
-    @State private var accessToken: String = ""
-    @State private var isJoining: Bool = false
     /// Connecting-phase label that has stuck around long enough to be
     /// worth showing the user. Updated from
     /// ``CallViewModelProtocol/connectingPhase`` with a ~300 ms reveal
     /// delay so brief phases on a fast network never flash on screen.
     @State private var visibleConnectingPhase: String?
+    /// The feed the user clicked to show in the main area.
+    @State private var pinnedFeedID: String?
     // NOTE: The earlier implementation auto-hid the control bar after a
     // timeout using a `controlsVisible` @State + `.animation(.easeInOut(..),
     // value: controlsVisible)` on the control bar's opacity, plus a
@@ -172,11 +170,7 @@ struct CallView: View {
 
             switch viewModel.state {
             case .idle:
-                if isPreparingCredentials {
-                    preparingView
-                } else {
-                    joinForm
-                }
+                preparingView
 
             case .connecting:
                 connectingView
@@ -200,6 +194,51 @@ struct CallView: View {
                     isError: true,
                     detail: message
                 )
+
+            case .ended(let message):
+                endedOverlay(
+                    title: "Call Ended",
+                    systemImage: "phone.down.fill",
+                    isError: false,
+                    detail: message
+                )
+            }
+
+            // Connection banner. No animation: animated overlays here
+            // previously tripped AppKit's constraint-update fault.
+            if let notice = viewModel.connectionNotice {
+                // Sit below the 1:1 participant name capsule by reserving
+                // its space.
+                let belowNameBar = viewModel.state == .connected
+                    && viewModel.participants.count < 2
+                VStack(spacing: 8) {
+                    if belowNameBar {
+                        participantNameBar.hidden()
+                    }
+                    CallConnectionBanner(notice: notice)
+                        .padding(.top, belowNameBar ? 0 : nil)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: viewModel.connectionNotice) { _, notice in
+            if let notice {
+                AccessibilityNotification.Announcement(notice.message).post()
+            }
+        }
+        .onChange(of: viewModel.participants.filter { $0.feed == .screen }) { old, new in
+            for feed in new where !old.contains(where: { $0.id == feed.id }) {
+                let name = ParticipantTile.personName(for: feed)
+                AccessibilityNotification.Announcement(String(
+                    localized: "\(name) started sharing their screen",
+                    comment: "VoiceOver announcement in a call")).post()
+            }
+            for feed in old where !new.contains(where: { $0.id == feed.id }) {
+                let name = ParticipantTile.personName(for: feed)
+                AccessibilityNotification.Announcement(String(
+                    localized: "\(name) stopped sharing their screen",
+                    comment: "VoiceOver announcement in a call")).post()
             }
         }
         .frame(minWidth: 320, minHeight: 480)
@@ -220,9 +259,16 @@ struct CallView: View {
             )
             .ignoresSafeArea()
 
+            // A shared screen or pinned feed → main area plus a strip.
             // 1 remote → primary video fills.
             // 2+ remotes → polished tile grid of remotes only.
-            if viewModel.participants.count >= 2 {
+            let stage = CallStage(feeds: viewModel.participants, pinnedID: pinnedFeedID)
+            if let main = stage.main {
+                stageLayout(main: main, others: stage.others)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
+                    .padding(.bottom, 96)
+            } else if viewModel.participants.count >= 2 {
                 remoteTilesGrid
                     .padding(.horizontal, 12)
                     .padding(.top, 12)
@@ -259,7 +305,12 @@ struct CallView: View {
                     Spacer()
                     HStack {
                         Spacer()
-                        selfViewPiP(id: localID)
+                        VStack(alignment: .trailing, spacing: 8) {
+                            if viewModel.isLocalScreenShareEnabled {
+                                sharingChip
+                            }
+                            selfViewPiP(id: localID)
+                        }
                     }
                 }
                 .padding(12)
@@ -329,10 +380,12 @@ struct CallView: View {
                         ForEach(0..<layout.cols, id: \.self) { col in
                             let idx = row * layout.cols + col
                             if idx < remotes.count {
-                                ParticipantTile(
-                                    viewModel: viewModel,
-                                    participant: remotes[idx]
-                                )
+                                pinButton(for: remotes[idx]) {
+                                    ParticipantTile(
+                                        viewModel: viewModel,
+                                        participant: remotes[idx]
+                                    )
+                                }
                                 .id(remotes[idx].id)
                             } else {
                                 Color.clear
@@ -342,6 +395,82 @@ struct CallView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Main Area (shared screen or pinned feed)
+
+    /// The main feed large, the others in a strip above it. Clicking a
+    /// strip feed pins it to the main area; clicking the main feed
+    /// unpins it, so a shared screen takes the main area again.
+    @ViewBuilder
+    private func stageLayout(main: CallParticipant, others: [CallParticipant]) -> some View {
+        VStack(spacing: 8) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(others) { feed in
+                        pinButton(for: feed) {
+                            ParticipantTile(viewModel: viewModel, participant: feed, isCompact: true)
+                        }
+                        .frame(width: 160, height: 90)
+                        .id(feed.id)
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            .frame(height: 90)
+
+            Group {
+                if pinnedFeedID == main.id {
+                    Button {
+                        pinnedFeedID = nil
+                    } label: {
+                        ParticipantTile(viewModel: viewModel, participant: main)
+                    }
+                    .buttonStyle(.plain)
+                    .help(Text("Unpin", comment: "Call window: tooltip on the pinned feed in the main area"))
+                    .accessibilityLabel(ParticipantTile.displayName(for: main))
+                    .accessibilityHint(Text(
+                        "Unpins this from the main area", comment: "Call window: VoiceOver hint on the pinned feed"))
+                } else {
+                    ParticipantTile(viewModel: viewModel, participant: main)
+                }
+            }
+            .id(main.id)
+        }
+    }
+
+    /// `tile` as a button that pins `feed` to the main area.
+    private func pinButton(for feed: CallParticipant, @ViewBuilder tile: () -> some View) -> some View {
+        Button {
+            pinnedFeedID = feed.id
+        } label: {
+            tile()
+        }
+        .buttonStyle(.plain)
+        .help(Text("Show in Main Area", comment: "Call window: tooltip on a participant or shared screen tile"))
+        .accessibilityLabel(ParticipantTile.displayName(for: feed))
+        .accessibilityHint(Text("Shows this in the main area", comment: "Call window: VoiceOver hint on a tile"))
+    }
+
+    /// Over the self view while sharing: says so, with a way to stop.
+    private var sharingChip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "rectangle.on.rectangle")
+                .accessibilityHidden(true)
+            Text("You’re Sharing", comment: "Call window: shown while the user shares their screen")
+            Button(String(localized: "Stop", comment: "Call window: stop sharing the screen")) {
+                Task { try? await viewModel.toggleScreenShare() }
+            }
+            .buttonStyle(.glassProminent)
+            .tint(.red)
+            .controlSize(.small)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.white)
+        .padding(.leading, 10)
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
+        .glassEffect(.regular, in: .capsule)
     }
 
     /// Picks rows×cols for `count` tiles given the available size.
@@ -416,70 +545,91 @@ struct CallView: View {
 
     @ViewBuilder
     private var controlBar: some View {
-        HStack(spacing: 20) {
-            // Microphone: split control (toggle + source menu) when more than
-            // one input is available, otherwise a plain toggle.
-            if viewModel.availableAudioInputs.count > 1 {
-                micSplitControl
-            } else {
-                controlButton(
-                    icon: viewModel.isLocalMicrophoneEnabled ? "mic.fill" : "mic.slash.fill",
-                    isActive: viewModel.isLocalMicrophoneEnabled,
-                    help: viewModel.isLocalMicrophoneEnabled ? "Mute" : "Unmute"
-                ) {
-                    Task { try? await viewModel.toggleMicrophone() }
+        // Each control is its own Liquid Glass shape; the container renders
+        // them together so they read as one floating group over the video.
+        GlassEffectContainer {
+            HStack(spacing: 20) {
+                // Microphone: split control (toggle + source menu) when more than
+                // one input is available, otherwise a plain toggle.
+                if viewModel.availableAudioInputs.count > 1 {
+                    micSplitControl
+                } else {
+                    controlButton(
+                        icon: viewModel.isLocalMicrophoneEnabled ? "mic.fill" : "mic.slash.fill",
+                        isActive: viewModel.isLocalMicrophoneEnabled,
+                        help: viewModel.isLocalMicrophoneEnabled ? "Mute" : "Unmute"
+                    ) {
+                        Task { try? await viewModel.toggleMicrophone() }
+                    }
                 }
-            }
 
-            // Camera: split control (toggle + source menu) when more than one
-            // camera is available, otherwise a plain toggle.
-            if viewModel.availableCameras.count > 1 {
-                cameraSplitControl
-            } else {
-                controlButton(
-                    icon: viewModel.isLocalCameraEnabled ? "video.fill" : "video.slash.fill",
-                    isActive: viewModel.isLocalCameraEnabled,
-                    help: viewModel.isLocalCameraEnabled ? "Camera Off" : "Camera On"
-                ) {
-                    Task { try? await viewModel.toggleCamera() }
+                // Camera: split control (toggle + source menu) when more than one
+                // camera is available, otherwise a plain toggle.
+                if viewModel.availableCameras.count > 1 {
+                    cameraSplitControl
+                } else {
+                    controlButton(
+                        icon: viewModel.isLocalCameraEnabled ? "video.fill" : "video.slash.fill",
+                        isActive: viewModel.isLocalCameraEnabled,
+                        help: viewModel.isLocalCameraEnabled ? "Camera Off" : "Camera On"
+                    ) {
+                        Task { try? await viewModel.toggleCamera() }
+                    }
                 }
-            }
 
-            // Live captions toggle (on-device speech-to-text via SpeechAnalyzer)
-            Button {
-                let next = !viewModel.isCaptionsEnabled
-                Task { await viewModel.setCaptionsEnabled(next) }
-            } label: {
-                Image(systemName: viewModel.isCaptionsEnabled ? "captions.bubble.fill" : "captions.bubble.fill")
-                    .font(.title3)
-                    .foregroundStyle(viewModel.isCaptionsEnabled ? .black : .white)
-                    .frame(width: 44, height: 44)
-                    .background(
-                        viewModel.isCaptionsEnabled ? Color.white : Color.white.opacity(0.15),
-                        in: Circle()
-                    )
-            }
-            .buttonStyle(.plain)
-            .help(viewModel.isCaptionsEnabled ? "Hide Captions" : "Show Captions")
+                // Share screen: the system picker chooses what to share.
+                Button {
+                    Task { try? await viewModel.toggleScreenShare() }
+                } label: {
+                    Image(systemName: "rectangle.on.rectangle")
+                        .font(.title3)
+                        .foregroundStyle(viewModel.isLocalScreenShareEnabled ? .black : .white)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(
+                    viewModel.isLocalScreenShareEnabled ? .regular.tint(.white).interactive() : .regular.interactive(),
+                    in: .circle)
+                .help(viewModel.isLocalScreenShareEnabled
+                    ? Text("Stop Sharing", comment: "Call control: stop sharing the screen")
+                    : Text("Share Screen", comment: "Call control: share a screen, window or app"))
+                .accessibilityLabel(viewModel.isLocalScreenShareEnabled
+                    ? Text("Stop Sharing", comment: "Call control: stop sharing the screen")
+                    : Text("Share Screen", comment: "Call control: share a screen, window or app"))
+                .disabled(viewModel.state != .connected)
 
-            // End call
-            Button {
-                // Disconnect — the .disconnected case in `body` calls
-                // onDismiss() immediately so the window closes.
-                Task { await viewModel.disconnect() }
-            } label: {
-                Image(systemName: "phone.down.fill")
-                    .font(.title3)
-                    .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(Color.red, in: Circle())
+                // Live captions toggle (on-device speech-to-text via SpeechAnalyzer)
+                Button {
+                    let next = !viewModel.isCaptionsEnabled
+                    Task { await viewModel.setCaptionsEnabled(next) }
+                } label: {
+                    Image(systemName: viewModel.isCaptionsEnabled ? "captions.bubble.fill" : "captions.bubble.fill")
+                        .font(.title3)
+                        .foregroundStyle(viewModel.isCaptionsEnabled ? .black : .white)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(
+                    viewModel.isCaptionsEnabled ? .regular.tint(.white).interactive() : .regular.interactive(),
+                    in: .circle)
+                .help(viewModel.isCaptionsEnabled ? "Hide Captions" : "Show Captions")
+
+                // End call
+                Button {
+                    // Disconnect — the .disconnected case in `body` calls
+                    // onDismiss() immediately so the window closes.
+                    Task { await viewModel.disconnect() }
+                } label: {
+                    Image(systemName: "phone.down.fill")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.tint(.red).interactive(), in: .circle)
+                .help("End Call")
             }
-            .buttonStyle(.plain)
-            .help("End Call")
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
-        .background(.ultraThinMaterial, in: Capsule())
     }
 
     /// A split control: the camera on/off toggle on the left and a disclosure
@@ -526,10 +676,7 @@ struct CallView: View {
             .fixedSize()
             .help("Camera Source")
         }
-        .background(
-            viewModel.isLocalCameraEnabled ? Color.white.opacity(0.15) : Color.red.opacity(0.8),
-            in: Capsule()
-        )
+        .glassEffect(Self.controlGlass(isActive: viewModel.isLocalCameraEnabled), in: .capsule)
     }
 
     /// Bridges the picker's selected id to `selectCamera`.
@@ -594,10 +741,7 @@ struct CallView: View {
             .fixedSize()
             .help("Microphone Source")
         }
-        .background(
-            viewModel.isLocalMicrophoneEnabled ? Color.white.opacity(0.15) : Color.red.opacity(0.8),
-            in: Capsule()
-        )
+        .glassEffect(Self.controlGlass(isActive: viewModel.isLocalMicrophoneEnabled), in: .capsule)
     }
 
     private var audioInputSelectionBinding: Binding<String?> {
@@ -619,13 +763,15 @@ struct CallView: View {
                 .font(.title3)
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
-                .background(
-                    isActive ? Color.white.opacity(0.15) : Color.red.opacity(0.8),
-                    in: Circle()
-                )
         }
         .buttonStyle(.plain)
+        .glassEffect(Self.controlGlass(isActive: isActive), in: .circle)
         .help(help)
+    }
+
+    /// Clear glass while a mic or camera is on, red-tinted while it's off.
+    private static func controlGlass(isActive: Bool) -> Glass {
+        isActive ? .regular.interactive() : .regular.tint(.red).interactive()
     }
 
     // MARK: - Participant Placeholder
@@ -745,67 +891,6 @@ struct CallView: View {
         }
     }
 
-    // MARK: - Join Form (manual entry fallback)
-
-    @ViewBuilder
-    private var joinForm: some View {
-        VStack(spacing: 0) {
-            Spacer()
-
-            VStack(spacing: 20) {
-                Image(systemName: "phone.fill")
-                    .font(.system(size: 44))
-                    .foregroundStyle(.white)
-
-                Text("Join Call")
-                    .font(.title2.bold())
-                    .foregroundStyle(.white)
-
-                Text("Enter the LiveKit server URL and access token.")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.7))
-                    .multilineTextAlignment(.center)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Server URL")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.7))
-                    TextField("wss://livekit.example.com", text: $serverURL)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-
-                    Text("Access Token")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.7))
-                        .padding(.top, 4)
-                    TextField("JWT token", text: $accessToken)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                }
-                .frame(maxWidth: 320)
-
-                HStack(spacing: 16) {
-                    Button("Cancel") { onDismiss() }
-                        .buttonStyle(.bordered)
-                        .foregroundStyle(.white)
-
-                    Button("Join") {
-                        guard !serverURL.isEmpty, !accessToken.isEmpty else { return }
-                        Task {
-                            isJoining = true
-                            try? await viewModel.connect(url: serverURL, token: accessToken, sfuServiceURL: "")
-                            isJoining = false
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(serverURL.isEmpty || accessToken.isEmpty || isJoining)
-                }
-            }
-            .padding(40)
-
-            Spacer()
-        }
-    }
 }
 
 // MARK: - Video Renderer
@@ -852,6 +937,8 @@ private struct VideoRendererView<Placeholder: View>: View {
 private struct ParticipantTile: View {
     let viewModel: any CallViewModelProtocol
     let participant: CallParticipant
+    /// A small tile in the strip beside the main area: no captions.
+    var isCompact = false
 
     private static let cornerRadius: CGFloat = 14
     /// Aspect used for camera-off tiles or before the first frame arrives.
@@ -897,7 +984,8 @@ private struct ParticipantTile: View {
             // this participant has recent transcribed text. Sits above the
             // name pill, centered horizontally. Uses the same shared
             // CC-styled helper as the 1:1 layout.
-            if let raw = viewModel.captions[participant.id]?
+            if !isCompact,
+               let raw = viewModel.captions[participant.id]?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty {
                 captionStrip(wrapForCaptions(raw))
@@ -923,14 +1011,17 @@ private struct ParticipantTile: View {
     @ViewBuilder
     private var placeholder: some View {
         VStack(spacing: 8) {
-            Image(systemName: "person.fill")
-                .font(.system(size: 44))
+            Image(systemName: participant.feed == .screen ? "rectangle.on.rectangle" : "person.fill")
+                .font(isCompact ? .title : .system(size: 44))
                 .foregroundStyle(.white.opacity(0.35))
-            Text(Self.displayName(for: participant))
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.white.opacity(0.6))
-                .lineLimit(1)
-                .padding(.horizontal, 12)
+            // A compact tile's name pill already names it.
+            if !isCompact {
+                Text(Self.displayName(for: participant))
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -942,9 +1033,30 @@ private struct ParticipantTile: View {
         // Solid dark capsule for guaranteed contrast over any video frame —
         // .ultraThinMaterial blends into bright frames and the name vanishes.
         HStack(spacing: 6) {
-            Image(systemName: participant.isMicrophoneEnabled ? "mic.fill" : "mic.slash.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(participant.isMicrophoneEnabled ? .white : .red)
+            if participant.isUnmapped {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.yellow)
+                    .help("This participant isn’t a member of the call. They may not be who they appear to be.")
+                    .accessibilityLabel("Unverified participant")
+            }
+            if participant.exposesE2EE {
+                Image(systemName: "lock.open.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .help("This participant’s app shares call audio and video outside end-to-end encryption, for example with a phone network.")
+                    .accessibilityLabel("Not end-to-end encrypted")
+            }
+            if participant.feed == .screen {
+                Image(systemName: "rectangle.on.rectangle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: participant.isMicrophoneEnabled ? "mic.fill" : "mic.slash.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(participant.isMicrophoneEnabled ? .white : .red)
+            }
             Text(Self.displayName(for: participant))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
@@ -960,13 +1072,23 @@ private struct ParticipantTile: View {
         .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
     }
 
+    /// The feed's name: the participant's, or "<Name>’s Screen".
+    static func displayName(for p: CallParticipant) -> String {
+        let name = personName(for: p)
+        return switch p.feed {
+        case .camera: name
+        case .screen:
+            String(localized: "\(name)’s Screen", comment: "Call window: a participant's shared screen")
+        }
+    }
+
     /// Pulls a friendly name out of the participant: `displayName` if the
     /// SFU/JWT supplied one, otherwise the localpart of the Matrix user ID
     /// (`@andrew:matrix.example.com:DEVICE` → `andrew`). Falls back to the
     /// raw id if neither pattern matches.
-    static func displayName(for p: CallParticipant) -> String {
+    static func personName(for p: CallParticipant) -> String {
         if let dn = p.displayName, !dn.isEmpty { return dn }
-        let id = p.id
+        let id = p.identity
         // LiveKit identity layout used by Element Call:
         // `@<localpart>:<server>:<deviceId>` — strip server + device.
         if id.hasPrefix("@") {
@@ -998,7 +1120,7 @@ private struct ParticipantTile: View {
 // MARK: - Previews
 
 #Preview("Preparing") {
-    CallView(viewModel: PreviewCallViewModel(), isPreparingCredentials: true, onDismiss: {})
+    CallView(viewModel: PreviewCallViewModel(), onDismiss: {})
         .frame(width: 360, height: 540)
 }
 
@@ -1007,6 +1129,36 @@ private struct ParticipantTile: View {
     return CallView(viewModel: vm, onDismiss: {})
         .frame(width: 360, height: 540)
         .task {
-            try? await vm.connect(url: "wss://preview.example.com", token: "preview-token", sfuServiceURL: "")
+            try? await vm.connect()
         }
+}
+
+#Preview("Reconnecting") {
+    let vm = PreviewCallViewModel()
+    vm.state = .connected
+    vm.localParticipantID = "@preview:matrix.org"
+    vm.participants = [
+        CallParticipant(
+            id: "@alice:matrix.org", displayName: "Alice Smith",
+            isCameraEnabled: true, isMicrophoneEnabled: true, isSpeaking: false),
+    ]
+    vm.connectionNotice = .reconnecting
+    return CallView(viewModel: vm, onDismiss: {})
+        .frame(width: 360, height: 540)
+}
+
+#Preview("Screen share") {
+    let vm = PreviewCallViewModel()
+    vm.state = .connected
+    vm.localParticipantID = "@preview:matrix.org"
+    let alice = CallParticipant(
+        id: "@alice:matrix.org", displayName: "Alice Smith",
+        isCameraEnabled: false, isMicrophoneEnabled: true, isSpeaking: true)
+    let bob = CallParticipant(
+        id: "@bob:matrix.org", displayName: "Bob Jones",
+        isCameraEnabled: false, isMicrophoneEnabled: false, isSpeaking: false)
+    vm.participants = [alice, alice.screenFeed(), bob]
+    vm.isLocalScreenShareEnabled = true
+    return CallView(viewModel: vm, onDismiss: {})
+        .frame(width: 720, height: 540)
 }
