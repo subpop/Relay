@@ -25,6 +25,7 @@ struct InspectorSecurityTab: View {
     let viewModel: TimelineInspectorViewModel
 
     @State private var isSaving = false
+    @State private var isConfirmingCallsOff = false
 
     /// Directory visibility is a server-side setting that requires admin privileges.
     private var canEditVisibility: Bool { viewModel.isCurrentUserAdmin }
@@ -41,6 +42,9 @@ struct InspectorSecurityTab: View {
                     joinRuleSection(details)
                     historySection(details)
                     guestAccessSection(details)
+                    if let callSetting = viewModel.callSetting {
+                        callsSection(callSetting)
+                    }
                 } else if viewModel.isLoading {
                     ProgressView()
                         .frame(maxWidth: .infinity)
@@ -60,6 +64,67 @@ struct InspectorSecurityTab: View {
             }
             .padding(.vertical)
             .disabled(isSaving)
+        }
+    }
+
+    // MARK: - Calls
+
+    private func callsSection(_ setting: CallSetting) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                if setting.canChange {
+                    Toggle(isOn: Binding(
+                        get: { setting.isEnabled },
+                        set: { enabled in
+                            if enabled {
+                                performUpdate { try await viewModel.setCallsEnabled(true) }
+                            } else {
+                                // Turning calls off ends any call in progress.
+                                isConfirmingCallsOff = true
+                            }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Allow Calls")
+                                .font(.callout)
+                            Text(setting.isEnabled
+                                 ? "Members can start and join calls in this room."
+                                 : "Calls are turned off in this room.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 2)
+                } else {
+                    SecurityStatusRow(
+                        icon: setting.isEnabled ? "phone.fill" : "phone.down",
+                        color: setting.isEnabled ? .green : .secondary,
+                        title: setting.isEnabled
+                            ? String(localized: "Calls Allowed")
+                            : String(localized: "Calls Off"),
+                        detail: setting.isEnabled
+                            ? String(localized: "Members can start and join calls in this room.")
+                            : String(localized: "Calls are turned off in this room. A room admin can turn them on.")
+                    )
+                    .padding(.vertical, 2)
+                }
+                if !setting.homeserverSupportsCalls {
+                    CallsUnsupportedNote()
+                }
+            }
+        } label: {
+            Label("Calls", systemImage: "phone")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal)
+        .confirmationDialog("Turn Off Calls?", isPresented: $isConfirmingCallsOff) {
+            Button("Turn Off Calls", role: .destructive) {
+                performUpdate { try await viewModel.setCallsEnabled(false) }
+            }
+        } message: {
+            Text("Calls in progress in this room will end.")
         }
     }
 
@@ -280,6 +345,17 @@ struct InspectorSecurityTab: View {
 
 /// A read-only row displaying a status icon, title, and detail description.
 /// Used in the Security and Settings inspector tabs to show non-editable state.
+/// A note in a room's Calls settings when the user's homeserver can't make
+/// calls: the settings still apply to members on other homeservers.
+struct CallsUnsupportedNote: View {
+    var body: some View {
+        Text("Your homeserver doesn’t support calls, so you can’t join them. This room’s call settings still apply to members on other homeservers.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct SecurityStatusRow: View {
     let icon: String
     let color: Color
@@ -316,4 +392,12 @@ struct SecurityStatusRow: View {
     InspectorSecurityTab(viewModel: .preview(asAdmin: true))
         .environment(PreviewFixtures.previewClient())
         .frame(width: 280, height: 600)
+}
+
+#Preview("Homeserver Without Calls") {
+    let viewModel = TimelineInspectorViewModel.preview(asAdmin: true)
+    viewModel.callSetting?.homeserverSupportsCalls = false
+    return InspectorSecurityTab(viewModel: viewModel)
+        .environment(PreviewFixtures.previewClient())
+        .frame(width: 280, height: 1000)
 }

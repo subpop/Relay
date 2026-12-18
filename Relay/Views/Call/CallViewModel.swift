@@ -19,22 +19,20 @@ import MatrixKit
 import MatrixRTC
 import OSLog
 import SwiftUI
+import Synchronization
 
 /// A concrete ``CallViewModelProtocol`` implementation backed by the LiveKit Swift SDK.
 ///
-/// ``CallViewModel`` owns a `LiveKit.Room` instance and bridges its delegate callbacks
-/// into ``@Observable`` state for SwiftUI consumption.
+/// MatrixRTC (the `m.call` slot membership, SFU tokens, and `m.per_member`
+/// keys) is run by the ``RTCCallCoordinator`` passed at init; this object
+/// handles media. It publishes on one LiveKit room (our SFU) and, per
+/// MSC4195, subscribes to a further room on each SFU another member
+/// publishes on, installing the coordinator's keys into every room.
 ///
-/// MatrixRTC signaling (membership publish/refresh/leave, SFU credentials, and
-/// E2EE key distribution) is handled by the ``RTCCallSession`` passed at init —
-/// our membership is published before this object is created (see
-/// `RelayClient.prepareCall`), so `connect(url:token:sfuServiceURL:)` only
-/// attaches to LiveKit, installs keys, and starts media.
-///
-/// The inner ``Delegate`` class implements `RoomDelegate` and dispatches all callbacks
-/// onto the main actor via `Task { @MainActor in … }` so that UI state mutations are
-/// always performed on the correct actor without requiring LiveKit itself to be
-/// `@MainActor`-aware.
+/// The inner ``Delegate`` class implements `RoomDelegate` for all rooms and
+/// dispatches callbacks onto the main actor via `Task { @MainActor in … }`
+/// so that UI state mutations are always performed on the correct actor
+/// without requiring LiveKit itself to be `@MainActor`-aware.
 @Observable
 @MainActor
 final class CallViewModel: CallViewModelProtocol {
@@ -42,6 +40,8 @@ final class CallViewModel: CallViewModelProtocol {
     private(set) var participants: [CallParticipant] = []
     private(set) var isLocalCameraEnabled: Bool = false
     private(set) var isLocalMicrophoneEnabled: Bool = false
+    private(set) var isLocalScreenShareEnabled: Bool = false
+    private(set) var isPresenterOverlayOn: Bool = false
     private(set) var localParticipantID: String?
     /// Human-readable label for the current step inside `.connecting`.
     /// Updated as the connect path moves through LiveKit attach, key
@@ -82,6 +82,17 @@ final class CallViewModel: CallViewModelProtocol {
     @ObservationIgnored
     private var videoViewCache: [String: (trackObjectID: ObjectIdentifier, view: AnyView)] = [:]
 
+    // MARK: - Screen sharing
+
+    /// Captures the shared screen, from the picker until the share stops.
+    @ObservationIgnored
+    private var screenShare: ScreenShareController?
+    @ObservationIgnored
+    private var screenSharePublication: LocalTrackPublication?
+    /// Follows the share's menu-bar stop and Presenter Overlay.
+    @ObservationIgnored
+    private var screenShareEventsTask: Task<Void, Never>?
+
     // MARK: - Camera selection
 
     /// Maps `CameraDevice.id` (`AVCaptureDevice.uniqueID`) back to the SDK
@@ -111,41 +122,85 @@ final class CallViewModel: CallViewModelProtocol {
     /// The LiveKit key provider used for per-participant AES-GCM frame encryption.
     @ObservationIgnored
     private var keyProvider: BaseKeyProvider?
-    /// `true` when the HKDF-SHA256 cryptor was successfully swapped in.
-    /// `false` means we fell back to the default PBKDF2 provider and interop
-    /// with Element Call will fail.
+    /// Runs the MatrixRTC side of the call: membership, SFU tokens, keys.
     @ObservationIgnored
-    private var hkdfKeyProviderInstalled: Bool = false
-    /// The local participant's current encryption key (raw 16 bytes).
+    private let coordinator: RTCCallCoordinator
+    /// Our `m.call` settings, re-sent when the camera toggles (intent).
     @ObservationIgnored
-    private var localEncryptionKey: Data?
-    /// The current key index (0-255, wraps around on ratchet).
+    private var callApplication: CallApplication
+    /// The latest members and SFU connections from the coordinator.
     @ObservationIgnored
-    private var localKeyIndex: Int = 0
-    /// MatrixRTC signaling session. Owns membership refresh, credential
-    /// exchange state, and the key distributor.
+    private var snapshot: RTCCallSnapshot?
+    /// Subscribe-only rooms on other members' SFUs, keyed by SFU URL.
     @ObservationIgnored
-    private let session: RTCCallSession
-    /// Our published call membership, refreshed periodically while connected.
+    private var subscriptionRooms: [URL: LiveKit.Room] = [:]
     @ObservationIgnored
-    private var membership: CallMembership
-    /// Delayed-leave event ID scheduled at join, cancelled on clean leave.
+    private var subscriptionKeyProviders: [URL: BaseKeyProvider] = [:]
+    /// Remote keys received so far, by `identity|index`, replayed into the
+    /// key providers of rooms joined later. Memory only.
     @ObservationIgnored
-    private var leaveDelayId: String?
-    /// SFU credentials minted at join. `CallManager.startCall` passes these
-    /// to `connect(url:token:sfuServiceURL:)`; the manual join form in
-    /// `CallView` supplies its own.
+    private var remoteKeys: [String: RTCMediaKey] = [:]
+    /// Our active media key; media is not published before it is installed.
     @ObservationIgnored
-    let credentials: LiveKitCredentials
-    /// Periodic refresh of our `m.call.member` state event so peers don't
-    /// expire our membership while the call is in progress. Element Call's
-    /// `MatrixRTCSession` does the equivalent.
+    private var ownKey: RTCMediaKey?
     @ObservationIgnored
-    private var heartbeatTask: Task<Void, Never>?
-    /// Consumes inbound `io.element.call.encryption_keys` to-device messages
-    /// and installs them in the key provider.
+    private var eventsTask: Task<Void, Never>?
+    /// The in-flight hang-up, so a second `disconnect()` (End Call, then
+    /// the window closing) waits for it instead of disconnecting LiveKit
+    /// before the leave is sent and the delayed leave cancelled.
     @ObservationIgnored
-    private var keyPumpTask: Task<Void, Never>?
+    private var disconnectTask: Task<Void, Never>?
+    /// Matrix display name for a member's user ID.
+    @ObservationIgnored
+    private let displayName: @MainActor (UserId) -> String?
+    /// Called once the call has ended, however it ended.
+    @ObservationIgnored
+    private let onEnd: @MainActor () -> Void
+    /// Whether the Mac has a network path. Reads an observable property,
+    /// so views showing ``connectionNotice`` update when it changes.
+    @ObservationIgnored
+    private let isNetworkConnected: @MainActor () -> Bool
+    /// The homeserver connection's latency and last response, for
+    /// deadlines scaled to the network.
+    @ObservationIgnored
+    private let networkHealth: @Sendable () async -> NetworkHealth
+
+    // MARK: - Connection Health
+
+    /// LiveKit is re-establishing the publishing room's connection.
+    @ObservationIgnored
+    private(set) var isReconnecting = false
+    /// A reconnect has lasted long enough to show. Most quick reconnects
+    /// finish in well under a second; flashing a banner for those is noise.
+    private(set) var isReconnectingVisible = false
+    @ObservationIgnored
+    private var reconnectRevealTask: Task<Void, Never>?
+    /// Recovery from a reconnect happened moments ago.
+    private(set) var recentlyReconnected = false
+    /// Joining again with a fresh membership after losing ours, or after
+    /// LiveKit's own reconnect stalled.
+    private(set) var isRejoining = false
+    @ObservationIgnored
+    private var rejoinTask: Task<Void, Never>?
+    /// Watches a LiveKit reconnect and rejoins if it stalls.
+    @ObservationIgnored
+    private var reconnectWatchTask: Task<Void, Never>?
+    /// When the current reconnect began, to tell whether the homeserver
+    /// has answered since.
+    @ObservationIgnored
+    private var reconnectingSinceDate: Date?
+    @ObservationIgnored
+    private var reconnectingSince: ContinuousClock.Instant?
+    @ObservationIgnored
+    private var reconnectedNoticeTask: Task<Void, Never>?
+
+    /// The connection banner to show, or nil when the call is healthy.
+    var connectionNotice: CallConnectionNotice? {
+        guard state == .connecting || state == .connected else { return nil }
+        return .current(
+            isNetworkConnected: isNetworkConnected(), isRejoining: isRejoining,
+            isReconnecting: isReconnectingVisible, recentlyReconnected: recentlyReconnected)
+    }
 
     // MARK: - Live Captions
 
@@ -230,267 +285,125 @@ final class CallViewModel: CallViewModelProtocol {
     /// volatile revision needs it.
     private static let captionHistoryMaxChars: Int = 168
 
-    /// Interval at which our call-member event is re-sent. Our `expires`
-    /// field is 4 hours; refreshing every 30 minutes keeps a generous
-    /// safety margin against missed sends.
-    private static let heartbeatInterval: Duration = .seconds(30 * 60)
-
     /// The Matrix room ID for this call, used for signaling and log context.
     @ObservationIgnored
     private let roomID: String
-    /// Local Matrix user/device IDs, for key-identity derivation and diagnostics.
+    /// Our Matrix user ID, for diagnostics.
     @ObservationIgnored
     private let localUserId: String
-    @ObservationIgnored
-    private let localDeviceId: String
 
     /// Whether this call uses LiveKit-level E2EE (GCM frame encryption).
     /// Mirrors the Matrix room's encryption state.
     private let isE2eeEnabled: Bool
 
-    /// Creates a call view model for an already-joined call.
+    /// The `m.call` settings a call starts with: the chosen intent (the
+    /// camera starts on only for video) and the ability to render both
+    /// media kinds.
+    static func initialApplication(intent: CallApplication.Intent) -> CallApplication {
+        CallApplication(
+            intent: intent,
+            capabilities: [CallApplication.Capability.renderAudio, CallApplication.Capability.renderVideo])
+    }
+
+    /// Creates a call view model; ``connect()`` joins the call.
     ///
     /// - Parameters:
-    ///   - session: The MatrixRTC signaling session.
-    ///   - joined: The join result — our membership, SFU credentials, and
-    ///     scheduled delayed-leave ID.
+    ///   - coordinator: Runs MatrixRTC for the call (not yet joined).
+    ///   - application: The `m.call` settings the coordinator joins with;
+    ///     its intent decides whether the camera starts on.
     ///   - roomId: The Matrix room ID string.
-    ///   - isRoomEncrypted: Whether the Matrix room has encryption enabled.
-    ///     When `true`, LiveKit-level GCM frame encryption + key exchange is enabled.
-    ///   - localUserId: Our Matrix user ID, for key-identity derivation.
-    ///   - localDeviceId: Our Matrix device ID, for key-identity derivation.
+    ///   - isRoomEncrypted: Whether the Matrix room is encrypted, which turns
+    ///     on LiveKit frame encryption with keys from the coordinator.
+    ///   - localUserId: Our Matrix user ID, for diagnostics.
+    ///   - displayName: Matrix display name lookup for call members.
+    ///   - onEnd: Called once the call ends.
+    ///   - isNetworkConnected: Whether the Mac has a network path.
+    ///   - networkHealth: The homeserver connection's latency estimate.
     init(
-        session: RTCCallSession,
-        joined: JoinedCall,
+        coordinator: RTCCallCoordinator,
+        application: CallApplication,
         roomId: String,
         isRoomEncrypted: Bool,
         localUserId: String,
-        localDeviceId: String
+        displayName: @escaping @MainActor (UserId) -> String?,
+        onEnd: @escaping @MainActor () -> Void,
+        isNetworkConnected: @escaping @MainActor () -> Bool = { true },
+        networkHealth: @escaping @Sendable () async -> NetworkHealth = {
+            NetworkHealth(requestTimeout: LatencyEstimator.initialTimeout, lastResponseAt: Date())
+        }
     ) {
         LiveKitLogBridgeInstaller.install()
-        self.session = session
-        self.membership = joined.membership
-        self.leaveDelayId = joined.leaveDelayId
-        self.credentials = joined.credentials
+        self.coordinator = coordinator
+        self.callApplication = application
         self.roomID = roomId
         self.isE2eeEnabled = isRoomEncrypted
         self.localUserId = localUserId
-        self.localDeviceId = localDeviceId
+        self.displayName = displayName
+        self.onEnd = onEnd
+        self.isNetworkConnected = isNetworkConnected
+        self.networkHealth = networkHealth
 
         let delegate = Delegate(viewModel: self)
         self.delegate = delegate
         room.add(delegate: delegate)
 
         if isRoomEncrypted {
-            // Per-participant key provider: each participant has their own key.
-            // Match Element Call's MatrixKeyProvider configuration so the JS
-            // LiveKit E2EE worker doesn't exhaust its ratchet window trying to
-            // decrypt our frames. Swift BaseKeyProvider defaults are
-            // ratchetWindowSize: 0, keyRingSize: 16; Element Call uses 10/256.
-            //
-            // Additionally: swap in an HKDF-SHA256-backed key provider. The
-            // LiveKit Swift SDK's default path constructs the ObjC provider
-            // with PBKDF2 (libwebrtc's default), but Element Call /
-            // livekit-client JS derives the AES-GCM key with HKDF from the
-            // same raw IKM — so the two sides produce different AES keys from
-            // matching fingerprints, and every frame's auth tag fails on the
-            // peer. See CallE2EE.makeHKDFKeyProvider for details.
-            let result = CallE2EE.makeHKDFKeyProvider(
-                ratchetWindowSize: 10,
-                keyRingSize: 256
-            )
-            self.keyProvider = result.provider
-            self.hkdfKeyProviderInstalled = result.hkdfInstalled
+            self.keyProvider = Self.makeKeyProvider()
         }
+    }
+
+    /// A per-participant key provider matching MSC4195: HKDF-SHA256 key
+    /// derivation (LiveKit's Swift default is PBKDF2, which peers would
+    /// not match), 128-bit AES keys, a 256-entry keyring for the 0–255 key
+    /// indices, and the default `LKFrameEncryptionKey` ratchet salt.
+    private static func makeKeyProvider() -> BaseKeyProvider {
+        BaseKeyProvider(options: KeyProviderOptions(
+            sharedKey: false, ratchetWindowSize: 10, keyRingSize: 256,
+            keyDerivationAlgorithm: .hkdf, keySize: .bits128))
     }
 
     // MARK: - CallViewModelProtocol
 
-    func connect(url: String, token: String, sfuServiceURL: String = "") async throws {
+    func connect() async throws {
         state = .connecting
-        connectingPhase = "Joining call server…"
+        connectingPhase = String(localized: "Joining call…")
         RelayLog.calls.info(
             "Connecting to call E2EE=\(self.isE2eeEnabled ? "enabled" : "disabled", privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
         )
+        // Subscribe before joining: the coordinator activates our first
+        // key during the join.
+        let events = await coordinator.events()
+        eventsTask = Task { [weak self] in
+            for await event in events {
+                await self?.handle(event)
+            }
+        }
+        var leaveCode = CallApplication.LeaveCode.transportError
         do {
-            // Microphone publish is deferred until AFTER the local E2EE key
-            // has been installed and distributed to peers. If we let
-            // LiveKit auto-publish the mic at connect time, the first
-            // audio frames hit the SFU before peers receive our key —
-            // their frame cryptor then ratchets past its window and
-            // poisons the key slot.
-            let connectOpts = ConnectOptions(
-                autoSubscribe: true,
-                enableMicrophone: false
-            )
-
-            // Enable LiveKit-level GCM frame encryption only for encrypted Matrix
-            // rooms. Element Call also uses LiveKit E2EE (SFrame) for encrypted
-            // rooms and no encryption for unencrypted rooms.
-            let encryptionOpts: EncryptionOptions? = keyProvider.map {
-                EncryptionOptions(keyProvider: $0, encryptionType: .gcm)
+            let snapshot = try await coordinator.join()
+            self.snapshot = snapshot
+            guard let publishing = snapshot.connections.first(where: \.isPublishing) else {
+                throw CallViewModelError.noPublishingConnection
             }
-            if isE2eeEnabled {
-                let kdfDetail = hkdfKeyProviderInstalled
-                    ? "HKDF-SHA256 key derivation active (Element Call interop path)."
-                    : "WARNING: HKDF swap failed — using default PBKDF2. Element Call peers will produce different AES keys from the same IKM and frames will fail to decrypt."
-                if hkdfKeyProviderInstalled {
-                    RelayLog.calls.debug("LiveKit E2EE enabled: GCM frame encryption active. \(kdfDetail, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
-                } else {
-                    RelayLog.calls.warning("LiveKit E2EE enabled: GCM frame encryption active. \(kdfDetail, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
-                }
-            } else {
-                RelayLog.calls.debug(
-                    "LiveKit E2EE disabled: unencrypted Matrix room, frames sent in the clear to the SFU room=\(self.roomID, privacy: .private(mask: .hash))"
-                )
-            }
-            let roomOpts = RoomOptions(
-                defaultVideoPublishOptions: VideoPublishOptions(
-                    preferredCodec: .vp8
-                ),
-                defaultAudioPublishOptions: AudioPublishOptions(
-                    dtx: true,
-                    red: false
-                ),
-                adaptiveStream: true,
-                dynacast: true,
-                encryptionOptions: encryptionOpts
-            )
+            connectingPhase = String(localized: "Joining call server…")
+            // Microphone publish waits until our key is installed: frames
+            // reaching peers before it would be undecryptable.
             try await room.connect(
-                url: url,
-                token: token,
-                connectOptions: connectOpts,
-                roomOptions: roomOpts
-            )
-            connectingPhase = "Preparing encryption…"
+                url: publishing.sfu.url.absoluteString,
+                token: publishing.token,
+                connectOptions: ConnectOptions(autoSubscribe: true, enableMicrophone: false),
+                roomOptions: Self.roomOptions(keyProvider: keyProvider))
             localParticipantID = room.localParticipant.identity?.stringValue
-            RelayLog.calls.debug(
-                "Connected to LiveKit localIdentity=\(self.localParticipantID ?? "unknown", privacy: .private(mask: .hash)) room=\(self.roomID, privacy: .private(mask: .hash))"
-            )
-
-            // CRITICAL: Register the local E2EE key in the keyProvider
-            // BEFORE publishing any media tracks. LiveKit begins encrypting
-            // frames the instant `setCamera(enabled: true)` attaches the
-            // track, so if the key isn't installed yet the first batch of
-            // frames is encrypted with nothing the remote peer can decrypt —
-            // and the peer's video decoder stalls on that first undecodable
-            // frame, resulting in perpetual black video.
-            //
-            // Key under the identity LiveKit assigned us (the JWT `sub`
-            // claim). The cryptor routes frames to remote peers' decoders
-            // using the *same* identity string LiveKit hands the SFU, so
-            // registering under the matrix-shaped `<user>:<device>` silently
-            // misroutes outbound frames on v2.
-            if self.isE2eeEnabled, let keyProvider = self.keyProvider {
-                let key = CallKeyDistributor.generateKey()
-                self.localEncryptionKey = key
-                // Diagnostic: warn when the LiveKit-assigned identity
-                // doesn't match the legacy matrix shape
-                // (`${sender}:${device_id}`). Normally the credential path
-                // keeps us on a known shape and this is silent; if it fires
-                // we've landed on the v2 hash identity — outbound frames
-                // still route correctly (we key under the LiveKit identity),
-                // but peers must compute the same identity from our
-                // `m.call.member` event to install our key for inbound.
-                let matrixSidIdentity = "\(localUserId):\(localDeviceId)"
-                if let livekitIdentity = self.localParticipantID,
-                    livekitIdentity != matrixSidIdentity {
-                    RelayLog.calls.debug(
-                        "LiveKit identity differs from legacy shape livekit=\(livekitIdentity, privacy: .private(mask: .hash)) legacy=\(matrixSidIdentity, privacy: .private(mask: .hash)) room=\(self.roomID, privacy: .private(mask: .hash))"
-                    )
-                }
-                let keyIndex = self.localKeyIndex
-                guard let livekitIdentity = self.localParticipantID, !livekitIdentity.isEmpty else {
-                    RelayLog.calls.error(
-                        "LiveKit assigned no local identity: cannot install local E2EE key, outbound frames will be undecodable room=\(self.roomID, privacy: .private(mask: .hash))"
-                    )
-                    throw CallViewModelError.missingLocalParticipantIdentity
-                }
-                let setKeyFailure = CallE2EE.setRawKey(
-                    key,
-                    on: keyProvider,
-                    participantId: livekitIdentity,
-                    index: Int32(keyIndex)
-                )
-                let failureNote = setKeyFailure.map { " setRawKey failure: \($0)." } ?? ""
-                if setKeyFailure == nil {
-                    RelayLog.calls.debug("Local E2EE key installed index=\(keyIndex, privacy: .public) participantId=\(livekitIdentity, privacy: .private(mask: .hash)). Frame cryptor will use this key for outbound frames before camera/mic publish.\(failureNote, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))")
-                } else {
-                    RelayLog.calls.error("Local E2EE key installed index=\(keyIndex, privacy: .public) participantId=\(livekitIdentity, privacy: .private(mask: .hash)). Frame cryptor will use this key for outbound frames before camera/mic publish.\(failureNote, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))")
-                }
+            if isE2eeEnabled {
+                connectingPhase = String(localized: "Preparing encryption…")
+                try await waitForOwnKey()
+                applySenderKeyIndex()
             }
+            await reconcileSubscriptions()
 
-            // Our membership was published at join time (before this view
-            // model existed). Start the heartbeat so peers don't expire us,
-            // and — for encrypted rooms — start consuming inbound keys and
-            // distribute our key to current members BEFORE publishing media.
-            // LiveKit begins encrypting the instant `setCamera(enabled:
-            // true)` attaches the track; if frames reach peers before our
-            // key does, their frame cryptor ratchets in the dark, blows
-            // through its `ratchetWindowSize` (10) worth of failures, and
-            // poisons the slot so our late-arriving key is rejected even
-            // though the raw IKM is correct.
-            connectingPhase = "Announcing presence to the room…"
-            self.heartbeatTask = Self.startHeartbeat(
-                session: session,
-                roomId: roomID,
-                membership: membership
-            )
-
-            if self.isE2eeEnabled, let keyProvider = self.keyProvider {
-                // Inbound keys: install under the identity the sender's
-                // distributor registered (hashed or legacy form). Our own
-                // key also loops back through here — reinstalling identical
-                // bytes under the same identity is a harmless no-op.
-                let keyStream = await session.keys.keyUpdates()
-                self.keyPumpTask = Task { [weak self] in
-                    for await update in keyStream {
-                        guard let self else { return }
-                        guard update.roomId.value == self.roomID else { continue }
-                        let failure = CallE2EE.setRawKey(
-                            update.key.key,
-                            on: keyProvider,
-                            participantId: update.key.identity,
-                            index: Int32(update.key.index)
-                        )
-                        if let failure {
-                            RelayLog.calls.warning(
-                                "Inbound E2EE key install failed identity=\(update.key.identity, privacy: .private(mask: .hash)) index=\(update.key.index, privacy: .public): \(failure, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
-                            )
-                        }
-                    }
-                }
-                // Pump decrypted to-device batches into the distributor's store.
-                Task.detached { [session] in
-                    await session.keys.pumpToDevice()
-                }
-
-                if let localKey = self.localEncryptionKey {
-                    connectingPhase = "Distributing encryption keys…"
-                    do {
-                        let members = try await session.memberships(roomId: RoomId(unchecked: roomID))
-                        let targetList = members.map(\.userId.value).sorted().joined(separator: ", ")
-                        RelayLog.calls.debug(
-                            "Distributing E2EE key to \(members.count, privacy: .public) member(s) before media publish recipients=\(targetList.isEmpty ? "(none)" : targetList, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
-                        )
-                        try await session.keys.distribute(
-                            roomId: RoomId(unchecked: roomID),
-                            memberships: members,
-                            membershipID: membership.membershipID,
-                            index: localKeyIndex,
-                            key: localKey
-                        )
-                    } catch {
-                        RelayLog.calls.warning(
-                            "E2EE key distribution failed: peers will see missing_key and our media will appear as black tiles to them. Error: \(error.localizedDescription, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
-                        )
-                    }
-                }
-            }
-
-            // Key is now installed locally and (best-effort) distributed to
-            // any existing call participants. Safe to publish media.
-            connectingPhase = "Starting camera & microphone…"
+            connectingPhase = String(localized: "Starting camera & microphone…")
+            leaveCode = CallApplication.LeaveCode.mediaError
+            connectingPhase = String(localized: "Starting camera & microphone…")
             await refreshCameras()
             // Prefer the last-used camera if it's still present; otherwise let
             // LiveKit pick the system default.
@@ -505,13 +418,23 @@ final class CallViewModel: CallViewModelProtocol {
                 AudioManager.shared.inputDevice = device
                 selectedAudioInputID = savedAudio
             }
-            try await room.localParticipant.setMicrophone(enabled: true)
-            try await room.localParticipant.setCamera(enabled: true, captureOptions: selectedCameraCaptureOptions())
-            // Reflect whichever device actually started so the picker checkmark
-            // is correct even when we defaulted.
-            if selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
+            try await enableMicrophone()
+            // The camera starts only when the user chose to join with video.
+            let withVideo = callApplication.intent == .video
+            if withVideo {
+                let camera = await cameraCapture()
+                try await publishingVideo(isScreenShare: false, cameraBitrate: camera.bitrate) { options in
+                    try await room.localParticipant.setCamera(
+                        enabled: true, captureOptions: camera.options, publishOptions: options)
+                }
+                // Reflect whichever device actually started so the picker
+                // checkmark is correct even when we defaulted.
+                if selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
+            }
 
-            isLocalCameraEnabled = true
+            // A hang-up while joining already ended the call.
+            if disconnectTask != nil { throw CancellationError() }
+            isLocalCameraEnabled = withVideo
             isLocalMicrophoneEnabled = true
             state = .connected
             connectingPhase = nil
@@ -527,101 +450,412 @@ final class CallViewModel: CallViewModelProtocol {
             syncParticipants(trackChanged: true)
 
             RelayLog.calls.info(
-                "Connected to call existingRemoteParticipants=\(self.room.remoteParticipants.count, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
+                "Connected to call SFUs=\(1 + self.subscriptionRooms.count, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))"
             )
         } catch {
+            // Hanging up while joining disconnects LiveKit under us, so the
+            // join step in flight fails (e.g. "connectionState is
+            // .disconnected"). That isn't a failure: the hang-up already
+            // left the slot and tore the call down.
+            if disconnectTask != nil {
+                RelayLog.calls.info(
+                    "Join stopped by hang-up room=\(self.roomID, privacy: .private(mask: .hash))")
+                throw CancellationError()
+            }
             // The native WebRTC audio engine returns -9000
             // (kAudioEngineErrorInsufficientDevicePermission) when
             // microphone access is denied. The LiveKit SDK wraps this in a
             // generic message, so surface a clearer description instead.
             let message: String
             if error.localizedDescription.contains("-9000") {
-                message = "Microphone access was denied. Grant access in System Settings › Privacy & Security."
+                message = String(localized: "Microphone access was denied. Grant access in System Settings › Privacy & Security.")
             } else {
                 message = error.localizedDescription
             }
-
             state = .failed(message)
             connectingPhase = nil
             RelayLog.calls.error(
                 "Call connection failed: \(error.localizedDescription, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
             )
+            await coordinator.leave(reason: RTCLeaveReason(code: leaveCode))
+            await tearDown()
             throw error
         }
     }
 
+    // MARK: - Connection health
+
+    /// LiveKit started reconnecting the publishing room.
+    fileprivate func mediaConnectionLost() {
+        reconnectedNoticeTask?.cancel()
+        recentlyReconnected = false
+        isReconnecting = true
+        if reconnectingSince == nil {
+            reconnectingSince = .now
+            reconnectingSinceDate = Date()
+        }
+        if reconnectRevealTask == nil, !isReconnectingVisible {
+            reconnectRevealTask = Task { [weak self] in
+                try? await Task.sleep(for: CallConnectionNotice.reconnectingRevealDelay)
+                // A cancelled reveal was already cleared by whoever ended it.
+                guard !Task.isCancelled, let self else { return }
+                self.reconnectRevealTask = nil
+                guard self.isReconnecting else { return }
+                self.isReconnectingVisible = true
+            }
+        }
+        watchReconnect()
+    }
+
+    /// While LiveKit reconnects, check once a second whether it has
+    /// stalled (see `CallReconnectPolicy`) and rejoin if so. LiveKit can
+    /// stay "reconnecting" indefinitely after its server dropped the
+    /// session.
+    private func watchReconnect() {
+        guard reconnectWatchTask == nil else { return }
+        reconnectWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.isReconnecting, !self.isRejoining,
+                    let since = self.reconnectingSince
+                else { break }
+                let health = await self.networkHealth()
+                let answered = (health.lastResponseAt ?? .distantPast) > (self.reconnectingSinceDate ?? .distantFuture)
+                if CallReconnectPolicy.isReconnectStuck(
+                    reconnectingFor: ContinuousClock.now - since,
+                    requestTimeout: health.requestTimeout,
+                    isNetworkConnected: self.isNetworkConnected(),
+                    homeserverAnsweredSinceReconnecting: answered)
+                {
+                    self.requestRejoin(reason: "LiveKit reconnect stalled")
+                    break
+                }
+            }
+            self?.reconnectWatchTask = nil
+        }
+    }
+
+    /// The publishing room is connected. After a reconnect, log how long
+    /// media was down and confirm recovery for a few seconds.
+    fileprivate func mediaConnectionRestored() {
+        guard isReconnecting else { return }
+        isReconnecting = false
+        reconnectWatchTask?.cancel()
+        reconnectWatchTask = nil
+        if let reconnectingSince {
+            let seconds = (ContinuousClock.now - reconnectingSince) / .seconds(1)
+            RelayLog.calls.info(
+                "Call reconnected after \(seconds, format: .fixed(precision: 1), privacy: .public)s room=\(self.roomID, privacy: .private(mask: .hash))")
+        }
+        reconnectingSince = nil
+        reconnectingSinceDate = nil
+        reconnectRevealTask?.cancel()
+        reconnectRevealTask = nil
+        // Confirm recovery only if the problem was on screen.
+        if isReconnectingVisible {
+            isReconnectingVisible = false
+            showReconnected()
+        }
+    }
+
+    /// Confirm recovery for a few seconds.
+    private func showReconnected() {
+        recentlyReconnected = true
+        reconnectedNoticeTask?.cancel()
+        reconnectedNoticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.recentlyReconnected = false
+        }
+    }
+
+    // MARK: - Rejoin
+
+    /// Rejoin the call in place: same window, fresh membership and media
+    /// session. Ignored while hanging up or already rejoining.
+    fileprivate func requestRejoin(reason: String) {
+        guard rejoinTask == nil, disconnectTask == nil, state == .connected else { return }
+        RelayLog.calls.warning(
+            "Rejoining call: \(reason, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
+        isRejoining = true
+        reconnectWatchTask?.cancel()
+        reconnectWatchTask = nil
+        rejoinTask = Task { [weak self] in
+            await self?.rejoinWithBackoff()
+        }
+    }
+
+    /// Try to rejoin, waiting for a network path before each attempt and
+    /// backing off between failures. After `maxRejoinAttempts` the call
+    /// is reported as disconnected.
+    private func rejoinWithBackoff() async {
+        let started = ContinuousClock.now
+        for attempt in 0..<CallReconnectPolicy.maxRejoinAttempts {
+            while !isNetworkConnected() {
+                guard (try? await Task.sleep(for: .seconds(1))) != nil else { return }
+            }
+            guard !Task.isCancelled, disconnectTask == nil else { return }
+            do {
+                try await rejoinOnce()
+                let seconds = (ContinuousClock.now - started) / .seconds(1)
+                RelayLog.calls.info(
+                    "Call rejoined after \(seconds, format: .fixed(precision: 1), privacy: .public)s attempts=\(attempt + 1, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
+                isRejoining = false
+                isReconnecting = false
+                isReconnectingVisible = false
+                reconnectRevealTask?.cancel()
+                reconnectRevealTask = nil
+                reconnectingSince = nil
+                reconnectingSinceDate = nil
+                rejoinTask = nil
+                showReconnected()
+                return
+            } catch {
+                guard !Task.isCancelled, disconnectTask == nil else { return }
+                RelayLog.calls.error(
+                    "Rejoin attempt \(attempt + 1, privacy: .public) failed: \(error.localizedDescription, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
+                let timeout = await networkHealth().requestTimeout
+                let delay = CallReconnectPolicy.backoff(afterAttempt: attempt, requestTimeout: timeout)
+                guard (try? await Task.sleep(for: delay)) != nil else { return }
+            }
+        }
+        guard disconnectTask == nil else { return }
+        isRejoining = false
+        rejoinTask = nil
+        state = .failed(String(localized: "You were disconnected from the call."))
+        await coordinator.leave(reason: RTCLeaveReason(code: CallApplication.LeaveCode.transportError))
+        await tearDown()
+    }
+
+    /// One rejoin: drop the media session tied to the old member ID, join
+    /// again through the coordinator, reconnect LiveKit with the new
+    /// token, and restore the user's microphone and camera.
+    private func rejoinOnce() async throws {
+        let subscriptions = Array(subscriptionRooms.values)
+        subscriptionRooms.removeAll()
+        subscriptionKeyProviders.removeAll()
+        for subscription in subscriptions { await subscription.disconnect() }
+        await room.disconnect()
+        ownKey = nil
+
+        let snapshot = try await coordinator.rejoin()
+        self.snapshot = snapshot
+        guard let publishing = snapshot.connections.first(where: \.isPublishing) else {
+            throw CallViewModelError.noPublishingConnection
+        }
+        try await room.connect(
+            url: publishing.sfu.url.absoluteString,
+            token: publishing.token,
+            connectOptions: ConnectOptions(autoSubscribe: true, enableMicrophone: false),
+            roomOptions: Self.roomOptions(keyProvider: keyProvider))
+        localParticipantID = room.localParticipant.identity?.stringValue
+        if isE2eeEnabled {
+            try await waitForOwnKey()
+            applySenderKeyIndex()
+        }
+        await reconcileSubscriptions()
+        if isLocalMicrophoneEnabled {
+            try await enableMicrophone()
+        }
+        if isLocalCameraEnabled {
+            let camera = await cameraCapture()
+            try await publishingVideo(isScreenShare: false, cameraBitrate: camera.bitrate) { options in
+                try await room.localParticipant.setCamera(
+                    enabled: true, captureOptions: camera.options, publishOptions: options)
+            }
+        }
+        // Disconnecting unpublished the share; the capture kept running.
+        if let screenShare, isLocalScreenShareEnabled {
+            let track = try await screenShare.makeTrack()
+            screenSharePublication = try await publishingVideo(isScreenShare: true) { options in
+                try await room.localParticipant.publish(videoTrack: track, options: options)
+            }
+        }
+        syncParticipants(trackChanged: true)
+        videoTrackRevision += 1
+    }
+
+    // MARK: - Coordinator events
+
+    private func handle(_ event: RTCCallEvent) async {
+        switch event {
+        case .updated(let snapshot):
+            self.snapshot = snapshot
+            await reconcileSubscriptions()
+            syncParticipants(trackChanged: true)
+        case .key(.ownKeyActivated(let key)):
+            ownKey = key
+            install(key, on: keyProvider)
+            applySenderKeyIndex()
+        case .key(.remoteKey(let key)):
+            remoteKeys["\(key.identity)|\(key.index)"] = key
+            install(key, on: keyProvider)
+            for provider in subscriptionKeyProviders.values { install(key, on: provider) }
+        case .membershipLost(let reason):
+            requestRejoin(reason: "Membership lost: \(reason)")
+        case .ended(let end):
+            // Only a live call is ended from here: our own hang-up already
+            // moved to `.disconnected`, and a failed connect to `.failed`.
+            guard state == .connected || state == .connecting else { return }
+            switch end {
+            case .left(_, let code) where code == RTCLeaveReason.Code.slotClosed:
+                state = .failed(String(localized: "Calls were turned off in this room."))
+            default:
+                state = .disconnected
+            }
+            await tearDown()
+        }
+    }
+
+    private func install(_ key: RTCMediaKey, on provider: BaseKeyProvider?) {
+        provider?.setKey(keyData: key.key, participantId: key.identity, index: Int32(key.index))
+    }
+
+    /// Encrypt our outgoing frames with the active key's index.
+    private func applySenderKeyIndex() {
+        guard let ownKey, let keyProvider else { return }
+        if let identity = room.localParticipant.identity?.stringValue, identity != ownKey.identity {
+            RelayLog.calls.error(
+                "LiveKit identity differs from our MatrixRTC identity; peers cannot map our media room=\(self.roomID, privacy: .private(mask: .hash))")
+        }
+        keyProvider.setCurrentKeyIndex(Int32(ownKey.index))
+    }
+
+    /// Wait for the coordinator to activate our first key, which it does
+    /// during the join. Fails rather than publishing unencrypted media.
+    private func waitForOwnKey() async throws {
+        for _ in 0..<50 where ownKey == nil {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard ownKey != nil else { throw CallViewModelError.missingLocalKey }
+    }
+
+    /// Connect to each other SFU members publish on (subscribe only) and
+    /// leave SFUs no one publishes on any more.
+    private func reconcileSubscriptions() async {
+        guard let snapshot, room.connectionState == .connected, let delegate else { return }
+        let wanted = Dictionary(
+            snapshot.connections.filter { !$0.isPublishing }.map { ($0.sfu.url, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for (url, subscription) in subscriptionRooms where wanted[url] == nil {
+            subscriptionRooms[url] = nil
+            subscriptionKeyProviders[url] = nil
+            await subscription.disconnect()
+        }
+        for (url, connection) in wanted where subscriptionRooms[url] == nil {
+            let subscription = LiveKit.Room()
+            subscription.add(delegate: delegate)
+            let provider = isE2eeEnabled ? Self.makeKeyProvider() : nil
+            for key in remoteKeys.values { install(key, on: provider) }
+            subscriptionRooms[url] = subscription
+            subscriptionKeyProviders[url] = provider
+            do {
+                try await subscription.connect(
+                    url: connection.sfu.url.absoluteString,
+                    token: connection.token,
+                    connectOptions: ConnectOptions(autoSubscribe: true, enableMicrophone: false),
+                    roomOptions: Self.roomOptions(keyProvider: provider))
+            } catch {
+                RelayLog.calls.warning(
+                    "Could not subscribe on a member's SFU; their media is unavailable: \(error.localizedDescription, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))")
+                subscriptionRooms[url] = nil
+                subscriptionKeyProviders[url] = nil
+            }
+        }
+        syncParticipants(trackChanged: true)
+    }
+
+    private static func roomOptions(keyProvider: BaseKeyProvider?) -> RoomOptions {
+        RoomOptions(
+            defaultVideoPublishOptions: videoPublishOptions(isScreenShare: false),
+            defaultAudioPublishOptions: AudioPublishOptions(dtx: true, red: false),
+            adaptiveStream: true,
+            dynacast: true,
+            encryptionOptions: keyProvider.map { EncryptionOptions(keyProvider: $0, encryptionType: .gcm) },
+            // Video statistics, logged by the delegate, explain what each
+            // side actually sends and receives.
+            reportRemoteTrackStatistics: true)
+    }
+
+    private func tearDown() async {
+        await stopScreenShare()
+        eventsTask?.cancel()
+        eventsTask = nil
+        ownKey = nil
+        remoteKeys.removeAll()
+        let subscriptions = Array(subscriptionRooms.values)
+        subscriptionRooms.removeAll()
+        subscriptionKeyProviders.removeAll()
+        for subscription in subscriptions { await subscription.disconnect() }
+        await room.disconnect()
+        onEnd()
+    }
+
+    /// End a call nobody joined because the people rung declined or
+    /// didn't answer, saying so instead of waiting on.
+    func endUnansweredCall(_ message: String) async {
+        guard state == .connected || state == .connecting, participants.isEmpty,
+              disconnectTask == nil
+        else { return }
+        RelayLog.calls.info("Ending unanswered call room=\(self.roomID, privacy: .private(mask: .hash))")
+        state = .ended(message)
+        await disconnect()
+    }
+
+    /// Publish the microphone, retrying once if it times out. Starting
+    /// macOS voice processing can take about as long as LiveKit's publish
+    /// timeout (5 s), so a first attempt sometimes misses it.
+    private func enableMicrophone() async throws {
+        do {
+            try await room.localParticipant.setMicrophone(enabled: true)
+        } catch let error as LiveKitError where error.type == .timedOut {
+            RelayLog.calls.info("Microphone publish timed out; retrying room=\(self.roomID, privacy: .private(mask: .hash))")
+            try await room.localParticipant.setMicrophone(enabled: true)
+        }
+    }
+
     func disconnect() async {
+        if let disconnectTask {
+            await disconnectTask.value
+            return
+        }
+        let task = Task { await performDisconnect() }
+        disconnectTask = task
+        await task.value
+    }
+
+    private func performDisconnect() async {
+        rejoinTask?.cancel()
+        rejoinTask = nil
+        reconnectWatchTask?.cancel()
+        reconnectWatchTask = nil
+        isRejoining = false
         RelayLog.calls.info(
             "Disconnected from call room=\(self.roomID, privacy: .private(mask: .hash))"
         )
         // Update UI state immediately — SwiftUI re-renders to the
-        // disconnected state while the awaited cleanup runs.
-        state = .disconnected
+        // disconnected state while the awaited cleanup runs. An explained
+        // ending keeps its overlay up until the user dismisses it.
+        if case .ended = state {} else { state = .disconnected }
         connectingPhase = nil
         participants = []
         isLocalCameraEnabled = false
         isLocalMicrophoneEnabled = false
         localParticipantID = nil
         videoViewCache.removeAll()
-        localEncryptionKey = nil
-        localKeyIndex = 0
         // Stop all captions before LiveKit unsubscribes the audio tracks
         // from under us — the renderers must be removed first.
         await stopAllCaptionTranscribers()
         isCaptionsEnabled = false
 
-        // Stop the heartbeat first so it can't race the leave event and
-        // accidentally re-publish a fresh membership while we're tearing down.
-        heartbeatTask?.cancel()
-        heartbeatTask = nil
-        keyPumpTask?.cancel()
-        keyPumpTask = nil
-
-        // Proper cleanup: clear our `m.call.member` content so peers
-        // see us leave immediately (otherwise they wait up to `expires`
-        // ms — 4 hours — before treating us as gone). Best-effort, capped
-        // by a short timeout so the UI never beach-balls if the homeserver
-        // is slow to respond.
-        let session = self.session
-        let roomId = self.roomID
-        let delayId = self.leaveDelayId
+        // Leave the slot so peers see us go at once (the delayed leave
+        // would otherwise fire later). Capped so a slow homeserver never
+        // stalls the UI; the leave continues in the background.
+        let coordinator = self.coordinator
         await Self.runWithTimeout(seconds: 2) {
-            try? await session.leave(roomId: RoomId(unchecked: roomId), delayId: delayId)
+            await coordinator.leave()
         }
-
-        await room.disconnect()
-    }
-
-    /// Re-sends our call-member state event on a fixed interval until cancelled.
-    /// Detached from `self` so the loop body has no actor hop.
-    nonisolated private static func startHeartbeat(
-        session: RTCCallSession,
-        roomId: String,
-        membership: CallMembership
-    ) -> Task<Void, Never> {
-        Task.detached(priority: .background) {
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: heartbeatInterval)
-                } catch {
-                    return  // cancelled
-                }
-                if Task.isCancelled { return }
-                do {
-                    try await session.refresh(
-                        roomId: RoomId(unchecked: roomId),
-                        membership: membership
-                    )
-                } catch {
-                    let description = error.localizedDescription
-                    await MainActor.run {
-                        RelayLog.calls.warning(
-                            "Call membership heartbeat refresh failed: other participants may treat us as having left when our event expires. Error: \(description, privacy: .private) room=\(roomId, privacy: .private(mask: .hash))"
-                        )
-                    }
-                }
-            }
-        }
+        await tearDown()
     }
 
     /// Runs `work` and returns when it completes or after `seconds`,
@@ -646,16 +880,133 @@ final class CallViewModel: CallViewModelProtocol {
 
     func toggleCamera() async throws {
         let enabled = !isLocalCameraEnabled
-        try await room.localParticipant.setCamera(
-            enabled: enabled,
-            captureOptions: enabled ? selectedCameraCaptureOptions() : nil
-        )
+        if enabled {
+            let camera = await cameraCapture()
+            try await publishingVideo(isScreenShare: false, cameraBitrate: camera.bitrate) { options in
+                try await room.localParticipant.setCamera(
+                    enabled: true, captureOptions: camera.options, publishOptions: options)
+            }
+        } else {
+            try await room.localParticipant.setCamera(enabled: false)
+        }
         isLocalCameraEnabled = enabled
         if enabled, selectedCameraID == nil { selectedCameraID = currentCameraDeviceID() }
+        // MSC4196: the membership's intent follows whether we send video.
+        callApplication.intent = enabled ? .video : .audio
+        let application = callApplication
+        let coordinator = self.coordinator
+        Task { try? await coordinator.update(application: application) }
         if let localID = localParticipantID {
             videoViewCache.removeValue(forKey: localID)
         }
         videoTrackRevision += 1
+    }
+
+    func toggleScreenShare() async throws {
+        if screenShare != nil {
+            await stopScreenShare()
+            return
+        }
+        guard state == .connected else { return }
+        let controller = ScreenShareController()
+        screenShare = controller
+        do {
+            let track = try await controller.start()
+            // Stopped, or the call ended, while the picker was up.
+            guard screenShare === controller else {
+                await controller.stop()
+                return
+            }
+            screenSharePublication = try await publishingVideo(isScreenShare: true) { options in
+                try await room.localParticipant.publish(videoTrack: track, options: options)
+            }
+        } catch {
+            if screenShare === controller { await stopScreenShare() }
+            if error is CancellationError { return }
+            RelayLog.calls.error(
+                "Screen share failed: \(error.localizedDescription, privacy: .public) room=\(self.roomID, privacy: .private(mask: .hash))")
+            throw error
+        }
+        isLocalScreenShareEnabled = true
+        videoTrackRevision += 1
+        RelayLog.calls.info("Started screen share room=\(self.roomID, privacy: .private(mask: .hash))")
+        screenShareEventsTask = Task { [weak self] in
+            for await event in controller.events {
+                switch event {
+                case .stopped:
+                    await self?.stopScreenShare()
+                case .presenterOverlay(let isOn):
+                    self?.isPresenterOverlayOn = isOn
+                    RelayLog.calls.info("Presenter Overlay \(isOn ? "on" : "off", privacy: .public)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Video codec
+
+    /// Options sending a camera or screen share in the codec chosen in
+    /// Settings (``CallVideoFormat``), or `codec`. The call server forwards
+    /// video as sent, so VP8 is offered as a backup it can ask for when a
+    /// viewer can't decode the chosen codec. A camera with a
+    /// `cameraBitrate` is sent at up to that rate.
+    private static func videoPublishOptions(
+        isScreenShare: Bool, cameraBitrate: Int? = nil, codec: VideoCodec? = nil
+    ) -> VideoPublishOptions {
+        let format = CallVideoFormat.current
+        let codec = codec ?? VideoCodec.from(name: format.codecName) ?? .vp8
+        // Hardware-encoded cameras send up to 4K, so their lower simulcast
+        // layers are 360p and 720p rather than LiveKit's 180p and 360p:
+        // mid-size tiles don't drop to 360p.
+        let layers: [VideoParameters] = !isScreenShare && cameraBitrate != nil
+            ? [360, 720].compactMap { height in
+                format.cameraBitrate(height: height).map {
+                    VideoParameters(
+                        dimensions: Dimensions(width: Int32(height * 16 / 9), height: Int32(height)),
+                        encoding: VideoEncoding(maxBitrate: $0, maxFps: 30))
+                }
+            }
+            : []
+        return VideoPublishOptions(
+            encoding: cameraBitrate.map { VideoEncoding(maxBitrate: $0, maxFps: 30) },
+            simulcastLayers: layers,
+            preferredCodec: codec,
+            preferredBackupCodec: codec == .vp8 ? nil : .vp8)
+    }
+
+    /// Runs `publish` with the chosen codec's options, and again with VP8's
+    /// if the call server hasn't enabled that codec.
+    @discardableResult
+    private func publishingVideo<Result>(
+        isScreenShare: Bool, cameraBitrate: Int? = nil, _ publish: (VideoPublishOptions) async throws -> Result
+    ) async throws -> Result {
+        let options = Self.videoPublishOptions(isScreenShare: isScreenShare, cameraBitrate: cameraBitrate)
+        do {
+            return try await publish(options)
+        } catch let error as LiveKitError where error.type == .codecNotSupported && options.preferredCodec != .vp8 {
+            RelayLog.calls.warning(
+                "Call server doesn't support \(options.preferredCodec?.name ?? "", privacy: .public); sending VP8 room=\(self.roomID, privacy: .private(mask: .hash))")
+            return try await publish(Self.videoPublishOptions(isScreenShare: isScreenShare, codec: .vp8))
+        }
+    }
+
+    /// Ends the share and unpublishes it. Safe when not sharing.
+    private func stopScreenShare() async {
+        guard let controller = screenShare else { return }
+        screenShare = nil
+        screenShareEventsTask?.cancel()
+        screenShareEventsTask = nil
+        isPresenterOverlayOn = false
+        await controller.stop()
+        if let publication = screenSharePublication {
+            screenSharePublication = nil
+            try? await room.localParticipant.unpublish(publication: publication)
+        }
+        if isLocalScreenShareEnabled {
+            isLocalScreenShareEnabled = false
+            videoTrackRevision += 1
+            RelayLog.calls.info("Stopped screen share room=\(self.roomID, privacy: .private(mask: .hash))")
+        }
     }
 
     func refreshCameras() async {
@@ -688,7 +1039,12 @@ final class CallViewModel: CallViewModelProtocol {
         if let publication = room.localParticipant.localVideoTracks.first(where: { $0.source == .camera }),
             let track = publication.track as? LocalVideoTrack,
             let capturer = track.capturer as? CameraCapturer {
-            let newOptions = capturer.options.copyWith(device: .value(avDevice as AVCaptureDevice?))
+            // The new camera may capture larger or smaller; the bitrate
+            // stays as published until the camera is next turned on.
+            let size = CallVideoFormat.current.cameraCaptureSize(from: Self.formats(of: avDevice))
+            let newOptions = capturer.options.copyWith(
+                device: .value(avDevice as AVCaptureDevice?),
+                dimensions: size.map { .value(Dimensions(width: Int32($0.width), height: Int32($0.height))) } ?? .absent)
             _ = try await capturer.set(options: newOptions)
             if let localID = localParticipantID {
                 videoViewCache.removeValue(forKey: localID)
@@ -700,11 +1056,33 @@ final class CallViewModel: CallViewModelProtocol {
         )
     }
 
-    /// Capture options pinned to the selected device, or `nil` to let LiveKit
-    /// use the system default.
-    private func selectedCameraCaptureOptions() -> CameraCaptureOptions? {
-        guard let id = selectedCameraID, let device = cameraDevicesByID[id] else { return nil }
-        return CameraCaptureOptions(device: device)
+    /// The chosen camera (else the first, as LiveKit would pick), captured
+    /// in its largest 30 fps format the video format allows, and the
+    /// bitrate to send that size at.
+    private func cameraCapture() async -> (options: CameraCaptureOptions, bitrate: Int?) {
+        let device = if let id = selectedCameraID, let device = cameraDevicesByID[id] {
+            device
+        } else {
+            (try? await CameraCapturer.captureDevices())?.first
+        }
+        let format = CallVideoFormat.current
+        let size = device.flatMap { format.cameraCaptureSize(from: Self.formats(of: $0)) }
+        let height = size?.height ?? 720
+        return (
+            CameraCaptureOptions(
+                device: device,
+                dimensions: Dimensions(width: Int32(size?.width ?? 1280), height: Int32(height))),
+            format.cameraBitrate(height: height))
+    }
+
+    /// The sizes and top frame rates `device` captures at.
+    private static func formats(of device: AVCaptureDevice) -> [CameraFormat] {
+        device.formats.map { format in
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return CameraFormat(
+                width: Int(size.width), height: Int(size.height),
+                maxFrameRate: format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0)
+        }
     }
 
     /// The `uniqueID` of the camera the local video track is currently
@@ -790,9 +1168,10 @@ final class CallViewModel: CallViewModelProtocol {
             // Attach to every currently-subscribed remote audio track. New
             // tracks subscribed after this point are picked up via the
             // didSubscribeTrack delegate callback.
-            for participant in room.remoteParticipants.values {
+            for participant in allRemoteParticipants {
                 guard let identity = participant.identity?.stringValue else { continue }
-                for publication in participant.audioTracks {
+                // Captions transcribe speech, not a shared screen's audio.
+                for publication in participant.audioTracks where publication.source == .microphone {
                     guard let track = publication.track as? RemoteAudioTrack else { continue }
                     await attachCaptionTranscriber(to: track, identity: identity, trackSid: publication.sid)
                 }
@@ -850,7 +1229,7 @@ final class CallViewModel: CallViewModelProtocol {
         if let ifTrackSid, captionTrackSids[identity] != ifTrackSid { return }
         guard let transcriber = captionTranscribers.removeValue(forKey: identity) else { return }
         captionTrackSids.removeValue(forKey: identity)
-        for participant in room.remoteParticipants.values where participant.identity?.stringValue == identity {
+        for participant in allRemoteParticipants where participant.identity?.stringValue == identity {
             for publication in participant.audioTracks {
                 if let track = publication.track as? RemoteAudioTrack {
                     track.remove(audioRenderer: transcriber)
@@ -885,7 +1264,7 @@ final class CallViewModel: CallViewModelProtocol {
     /// that reuses the identity doesn't tear down the freshly-attached
     /// transcriber for the new session.
     private func detachCaptionTranscriberIfGone(identity: String) async {
-        let stillPresent = room.remoteParticipants.values.contains {
+        let stillPresent = allRemoteParticipants.contains {
             $0.identity?.stringValue == identity
         }
         guard !stillPresent else { return }
@@ -990,12 +1369,7 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     func videoAspectRatio(for participantID: String) -> CGFloat? {
-        let isLocal = room.localParticipant.identity?.stringValue == participantID
-        let participant: Participant? = isLocal
-            ? room.localParticipant
-            : room.remoteParticipants.values.first { $0.identity?.stringValue == participantID }
-
-        guard let publication = participant?.videoTracks.first,
+        guard let publication = videoPublication(for: participantID),
             !publication.isMuted,
             let track = publication.track as? VideoTrack else {
             return nil
@@ -1008,12 +1382,10 @@ final class CallViewModel: CallViewModelProtocol {
     }
 
     func makeVideoView(for participantID: String) -> AnyView? {
-        let isLocal = room.localParticipant.identity?.stringValue == participantID
-        let participant: Participant? = isLocal
-            ? room.localParticipant
-            : room.remoteParticipants.values.first { $0.identity?.stringValue == participantID }
+        let (identity, feed) = CallParticipant.parse(participantID)
+        let isLocal = room.localParticipant.identity?.stringValue == identity
 
-        guard let publication = participant?.videoTracks.first,
+        guard let publication = videoPublication(for: participantID),
             !publication.isMuted,
             let track = publication.track as? VideoTrack
         else {
@@ -1034,79 +1406,43 @@ final class CallViewModel: CallViewModelProtocol {
             return cached.view
         }
 
+        // Our camera is mirrored like a mirror; a shared screen never is.
+        // Screens fit rather than fill, so shared text isn't cropped.
         let view = AnyView(
             SwiftUIVideoView(track,
-                layoutMode: .fill,
-                mirrorMode: isLocal ? .mirror : .off)
+                layoutMode: feed == .screen ? .fit : .fill,
+                mirrorMode: isLocal && feed == .camera ? .mirror : .off)
         )
         videoViewCache[participantID] = (trackObjectID: trackID, view: view)
         return view
     }
 
-    // MARK: - E2EE Key Redistribution
-
-    /// Re-sends the local encryption key to all current call members so a
-    /// peer that just joined can decrypt our media.
-    ///
-    /// Re-fetches `m.call.member` state and broadcasts to everyone, matching
-    /// Element Call's `RTCEncryptionManager` behaviour on membership changes —
-    /// slightly inefficient (existing peers receive our key twice) but correct
-    /// on both legacy and v2 identity paths.
-    ///
-    /// The `participantIdentity` parameter is only used for logging.
-    fileprivate func redistributeKey(to participantIdentity: String) {
-        guard let key = localEncryptionKey, isE2eeEnabled else { return }
-        let index = localKeyIndex
-        let session = self.session
-        let roomId = self.roomID
-        let memberID = self.membership.membershipID
-
-        Task {
-            do {
-                let members = try await session.memberships(roomId: RoomId(unchecked: roomId))
-                guard !members.isEmpty else { return }
-                try await session.keys.distribute(
-                    roomId: RoomId(unchecked: roomId),
-                    memberships: members,
-                    membershipID: memberID,
-                    index: index,
-                    key: key
-                )
-            } catch {
-                await MainActor.run {
-                    RelayLog.calls.warning(
-                        "E2EE key redistribution failed trigger=\(participantIdentity, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private) room=\(roomId, privacy: .private(mask: .hash))"
-                    )
-                }
-            }
-        }
-    }
-
-    /// Surfaces a call-membership failure to unified logging. The most
-    /// common failure shape in the wild is M_FORBIDDEN because the room's
-    /// `power_levels.events.org.matrix.msc3401.call.member` defaults to
-    /// `state_default` (50) instead of being explicitly lowered to 0 — when
-    /// hit, peers running Element Call / Element X have no Matrix-level
-    /// record of us joining the call, so they never send us their E2EE key
-    /// and our tiles stay black. Relay-created rooms set the override at
-    /// creation; rooms created elsewhere may not.
-    fileprivate func logCallMembershipFailure(_ error: Error, description: String) {
-        let isPowerLevelDenial = description.contains("M_FORBIDDEN")
-            && description.contains("org.matrix.msc3401.call.member")
-            && description.contains("power")
-        let summary = "Call membership state event rejected"
-        let detail: String
-        if isPowerLevelDenial {
-            detail = "Homeserver returned M_FORBIDDEN: this room requires a higher power level to send `org.matrix.msc3401.call.member`. Ask a room admin to set its required power level to 0 (Relay-created rooms do this automatically). Without this event in room state, other participants can't send you E2EE keys and your tiles will stay black on encrypted calls. Raw error: \(description)"
-        } else {
-            detail = "Without a successful call membership state event, peers can't see you as a call participant and won't send you E2EE keys. Raw error: \(description)"
-        }
-        RelayLog.calls.error(
-            "\(summary, privacy: .private): \(detail, privacy: .private) room=\(self.roomID, privacy: .private(mask: .hash))"
-        )
-    }
-
     // MARK: - Participant Sync
+
+    /// Remote participants on every SFU we are connected to.
+    private var allRemoteParticipants: [RemoteParticipant] {
+        Array(room.remoteParticipants.values)
+            + subscriptionRooms.values.flatMap { $0.remoteParticipants.values }
+    }
+
+    /// The participant with `identity`: ourselves, else the instance
+    /// publishing media when a member appears on several SFUs.
+    private func participant(identity: String) -> Participant? {
+        if room.localParticipant.identity?.stringValue == identity { return room.localParticipant }
+        let matches = allRemoteParticipants.filter { $0.identity?.stringValue == identity }
+        return matches.first { !$0.trackPublications.isEmpty } ?? matches.first
+    }
+
+    /// The video publication the feed `feedID` shows: the participant's
+    /// screen share, or their camera.
+    private func videoPublication(for feedID: String) -> TrackPublication? {
+        let (identity, feed) = CallParticipant.parse(feedID)
+        let videoTracks = participant(identity: identity)?.videoTracks ?? []
+        return switch feed {
+        case .screen: videoTracks.first { $0.source == .screenShareVideo }
+        case .camera: videoTracks.first { $0.source != .screenShareVideo }
+        }
+    }
 
     /// Re-syncs the ``participants`` array from the room's remote participants.
     /// - Parameter trackChanged: When `true`, also bumps ``videoTrackRevision``
@@ -1115,14 +1451,34 @@ final class CallViewModel: CallViewModelProtocol {
     fileprivate func syncParticipants(trackChanged: Bool = false) {
         if trackChanged { videoTrackRevision += 1 }
 
-        let newParticipants = room.remoteParticipants.values.map { participant in
-            CallParticipant(
-                id: participant.identity?.stringValue ?? participant.sid?.stringValue ?? UUID().uuidString,
-                displayName: participant.name,
+        // A member subscribing on our SFU also appears there without
+        // tracks; prefer the instance that publishes media.
+        var byIdentity: [String: RemoteParticipant] = [:]
+        for participant in allRemoteParticipants {
+            guard let id = participant.identity?.stringValue else { continue }
+            if let existing = byIdentity[id], !existing.trackPublications.isEmpty { continue }
+            byIdentity[id] = participant
+        }
+        let newParticipants = byIdentity.keys.sorted().flatMap { id -> [CallParticipant] in
+            guard let participant = byIdentity[id] else { return [] }
+            let member = snapshot?.member(forParticipantIdentity: id)
+            let camera = CallParticipant(
+                id: id,
+                displayName: member.flatMap { displayName($0.sender) ?? $0.sender.value }
+                    ?? participant.name,
                 isCameraEnabled: participant.isCameraEnabled(),
                 isMicrophoneEnabled: participant.isMicrophoneEnabled(),
-                isSpeaking: participant.isSpeaking
+                isSpeaking: participant.isSpeaking,
+                // MSC4143: streams with no matching member may be an
+                // eavesdropper or impersonator; flag them to the user.
+                isUnmapped: member == nil,
+                // Only meaningful when the call is end-to-end encrypted.
+                exposesE2EE: isE2eeEnabled && member?.member.application
+                    .flatMap(CallApplication.init)?
+                    .supports(CallApplication.Capability.exposesE2EE) == true
             )
+            // A shared screen is a feed of its own, after the camera.
+            return participant.isScreenShareEnabled() ? [camera, camera.screenFeed()] : [camera]
         }
 
         // Prune video view cache for participants who have left.
@@ -1170,6 +1526,51 @@ final class CallViewModel: CallViewModelProtocol {
             }
         }
 
+        /// When each video track's statistics were last logged.
+        private let statisticsLoggedAt = Mutex<[ObjectIdentifier: ContinuousClock.Instant]>([:])
+        /// Each RTP stream's byte count and timestamp (µs) when last
+        /// logged, to measure the bitrate it actually carried.
+        private let streamBytes = Mutex<[String: (bytes: UInt64, timestamp: Double)]>([:])
+
+        /// Kilobits per second `stream` carried since it was last logged.
+        private func measuredKbps(_ id: String, bytes: UInt64?, timestamp: Double) -> Int? {
+            guard let bytes else { return nil }
+            let previous = streamBytes.withLock { $0.updateValue((bytes, timestamp), forKey: id) }
+            guard let previous, timestamp > previous.timestamp, bytes >= previous.bytes else { return nil }
+            // Bits per microsecond are megabits per second.
+            return Int(Double(bytes - previous.bytes) * 8 * 1000 / (timestamp - previous.timestamp))
+        }
+
+        /// Logs what each video track sends or receives every ten seconds:
+        /// resolution, frame rate, codec and coder, and for sending, the
+        /// target bitrate and what limits quality (CPU or bandwidth).
+        func track(
+            _ track: Track, didUpdateStatistics statistics: TrackStatistics,
+            simulcastStatistics: [VideoCodec: TrackStatistics]
+        ) {
+            guard track.kind == .video else { return }
+            let isDue = statisticsLoggedAt.withLock { loggedAt in
+                let now = ContinuousClock.now
+                guard loggedAt[ObjectIdentifier(track)].map({ $0.duration(to: now) >= .seconds(10) }) ?? true
+                else { return false }
+                loggedAt[ObjectIdentifier(track)] = now
+                return true
+            }
+            guard isDue else { return }
+            let codec = statistics.codec.first?.mimeType ?? "?"
+            let source = String(describing: track.source)
+            for stream in statistics.outboundRtpStream {
+                let sent = measuredKbps(stream.id, bytes: stream.bytesSent, timestamp: stream.timestamp)
+                RelayLog.calls.info(
+                    "Sending \(source, privacy: .public) layer=\(stream.rid ?? "-", privacy: .public) active=\(stream.active.map(String.init) ?? "?", privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps target=\(Int((stream.targetBitrate ?? 0) / 1000)) kbps sent=\(sent.map(String.init) ?? "?", privacy: .public) kbps limit=\(stream.qualityLimitationReason?.rawValue ?? "?", privacy: .public) codec=\(codec, privacy: .public) encoder=\(stream.encoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientEncoder.map(String.init) ?? "?", privacy: .public)")
+            }
+            for stream in statistics.inboundRtpStream {
+                let received = measuredKbps(stream.id, bytes: stream.bytesReceived, timestamp: stream.timestamp)
+                RelayLog.calls.info(
+                    "Receiving \(source, privacy: .public) \(stream.frameWidth ?? 0)x\(stream.frameHeight ?? 0) \(Int(stream.framesPerSecond ?? 0)) fps received=\(received.map(String.init) ?? "?", privacy: .public) kbps dropped=\(stream.framesDropped ?? 0) freezes=\(stream.freezeCount ?? 0) codec=\(codec, privacy: .public) decoder=\(stream.decoderImplementation ?? "?", privacy: .public) hardware=\(stream.powerEfficientDecoder.map(String.init) ?? "?", privacy: .public)")
+            }
+        }
+
         /// Attaches `self` as a `TrackDelegate` on a publication's underlying
         /// video track if present. Multicast — safe to call repeatedly.
         func observeDimensions(of publication: TrackPublication?) {
@@ -1177,22 +1578,50 @@ final class CallViewModel: CallViewModelProtocol {
             videoTrack.add(delegate: self)
         }
 
+        /// Quick reconnects (ICE restarts, e.g. after a network switch)
+        /// leave `connectionState` alone and are only reported here.
+        func room(_ room: LiveKit.Room, didStartReconnectWithMode reconnectMode: ReconnectMode) {
+            Task { @MainActor [weak viewModel] in
+                guard let viewModel, room === viewModel.room, viewModel.state == .connected else { return }
+                viewModel.mediaConnectionLost()
+                RelayLog.calls.warning(
+                    "Call reconnecting mode=\(String(describing: reconnectMode), privacy: .public) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
+                )
+            }
+        }
+
+        func room(_ room: LiveKit.Room, didCompleteReconnectWithMode reconnectMode: ReconnectMode) {
+            Task { @MainActor [weak viewModel] in
+                guard let viewModel, room === viewModel.room else { return }
+                viewModel.mediaConnectionRestored()
+            }
+        }
+
         func room(_ room: LiveKit.Room, didUpdateConnectionState connectionState: LiveKit.ConnectionState, from oldValue: LiveKit.ConnectionState) {
             Task { @MainActor [weak viewModel] in
-                guard let viewModel else { return }
+                // Subscription rooms come and go; our publishing room is the call.
+                guard let viewModel, room === viewModel.room else { return }
                 switch connectionState {
                 case .connected:
                     if viewModel.state != .connected {
                         viewModel.state = .connected
                     }
+                    viewModel.mediaConnectionRestored()
                 case .disconnected:
-                    if viewModel.state == .connected {
-                        viewModel.state = .disconnected
+                    // LiveKit dropping a live call on its own is a failure
+                    // to recover from, not a hang-up; our own hang-up and
+                    // rejoin disconnect deliberately.
+                    if viewModel.state == .connected, !viewModel.isRejoining,
+                        viewModel.disconnectTask == nil {
+                        viewModel.requestRejoin(reason: "LiveKit disconnected")
                     }
+                    viewModel.isReconnecting = false
+                    viewModel.isReconnectingVisible = false
                     RelayLog.calls.warning(
                         "LiveKit connection disconnected previous=\(Self.describe(oldValue), privacy: .public) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                     )
                 case .reconnecting:
+                    viewModel.mediaConnectionLost()
                     RelayLog.calls.warning(
                         "Call reconnecting room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                     )
@@ -1270,9 +1699,6 @@ final class CallViewModel: CallViewModelProtocol {
                     "Remote participant connected identity=\(identityStr, privacy: .private(mask: .hash)) sid=\(sidStr, privacy: .private(mask: .hash)) name=\(displayName, privacy: .private) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                 )
                 viewModel.syncParticipants(trackChanged: true)
-                if viewModel.isE2eeEnabled, let identity = participant.identity?.stringValue {
-                    viewModel.redistributeKey(to: identity)
-                }
             }
         }
 
@@ -1287,7 +1713,7 @@ final class CallViewModel: CallViewModelProtocol {
                     "Subscribed to remote \(kind, privacy: .public) track identity=\(identityStr, privacy: .private(mask: .hash)) trackSid=\(sid, privacy: .private(mask: .hash)) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                 )
                 viewModel.syncParticipants(trackChanged: true)
-                if viewModel.isCaptionsEnabled,
+                if viewModel.isCaptionsEnabled, publication.source == .microphone,
                    let identity = participant.identity?.stringValue,
                    let track = publication.track as? RemoteAudioTrack {
                     await viewModel.attachCaptionTranscriber(to: track, identity: identity, trackSid: sid)
@@ -1339,6 +1765,8 @@ final class CallViewModel: CallViewModelProtocol {
                 RelayLog.calls.debug(
                     "Published local \(kind, privacy: .public) track trackSid=\(sid, privacy: .private(mask: .hash)) room=\(viewModel.roomID, privacy: .private(mask: .hash))"
                 )
+                // New tracks get new sender cryptors, at key index 0.
+                viewModel.applySenderKeyIndex()
                 viewModel.videoTrackRevision += 1
             }
         }
@@ -1439,13 +1867,15 @@ final class CallViewModel: CallViewModelProtocol {
 /// the user via the error reporter or the call sheet need a
 /// `LocalizedError`; internal-only failures can be plain `Swift.Error`.
 enum CallViewModelError: LocalizedError {
-    case missingLocalParticipantIdentity
+    case noPublishingConnection
+    case missingLocalKey
 
     var errorDescription: String? {
         switch self {
-        case .missingLocalParticipantIdentity:
-            return "LiveKit didn't assign an identity to the local participant; "
-                + "the call can't be encrypted. Try reconnecting."
+        case .noPublishingConnection:
+            return String(localized: "No call server could be reached for your media. Try again.")
+        case .missingLocalKey:
+            return String(localized: "The call's encryption key wasn't ready, so media wasn't sent. Try again.")
         }
     }
 }
