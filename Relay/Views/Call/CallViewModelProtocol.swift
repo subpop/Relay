@@ -27,12 +27,27 @@ enum CallState: Sendable, Equatable {
     case disconnected
     /// The call failed with an error message.
     case failed(String)
+    /// The call ended for a reason worth showing, such as the person
+    /// rung declining or not answering.
+    case ended(String)
 }
 
-/// A snapshot of a single call participant.
+/// A snapshot of one video feed in a call: a participant's camera, or a
+/// screen they are sharing. A participant sharing their screen has two.
 struct CallParticipant: Identifiable, Sendable, Equatable {
-    /// The participant's identity string (typically their Matrix user ID).
+    /// Which of a participant's video sources a tile shows.
+    enum Feed: Sendable, Equatable {
+        case camera
+        case screen
+    }
+
+    /// The feed's identifier: the participant's identity for their camera,
+    /// or ``screenID(for:)`` for their screen.
     let id: String
+    /// The participant's LiveKit identity.
+    let identity: String
+    /// Which video source the feed shows.
+    let feed: Feed
     /// The participant's display name, if available.
     let displayName: String?
     /// Whether the participant has their camera enabled.
@@ -41,20 +56,57 @@ struct CallParticipant: Identifiable, Sendable, Equatable {
     let isMicrophoneEnabled: Bool
     /// Whether the participant is currently speaking.
     let isSpeaking: Bool
+    /// Whether no call member matches this participant: a stream the
+    /// MatrixRTC session cannot account for (MSC4143 asks clients to flag
+    /// these, as they may be eavesdroppers or impersonators).
+    let isUnmapped: Bool
+    /// Whether the participant's client discloses `m.exposes_e2ee`
+    /// (MSC4196): it bridges decrypted call media elsewhere, such as a
+    /// phone network, so the call is not end-to-end encrypted for them.
+    let exposesE2EE: Bool
 
     init(
         id: String,
+        feed: Feed = .camera,
         displayName: String?,
         isCameraEnabled: Bool,
         isMicrophoneEnabled: Bool,
-        isSpeaking: Bool
+        isSpeaking: Bool,
+        isUnmapped: Bool = false,
+        exposesE2EE: Bool = false
     ) {
-        self.id = id
+        self.id = feed == .screen ? Self.screenID(for: id) : id
+        self.identity = id
+        self.feed = feed
         self.displayName = displayName
         self.isCameraEnabled = isCameraEnabled
         self.isMicrophoneEnabled = isMicrophoneEnabled
         self.isSpeaking = isSpeaking
+        self.isUnmapped = isUnmapped
+        self.exposesE2EE = exposesE2EE
     }
+
+    /// The feed identifier for `identity`'s shared screen.
+    static func screenID(for identity: String) -> String { identity + screenSuffix }
+
+    /// The identity and feed a feed identifier names.
+    static func parse(_ id: String) -> (identity: String, feed: Feed) {
+        id.hasSuffix(screenSuffix)
+            ? (String(id.dropLast(screenSuffix.count)), .screen)
+            : (id, .camera)
+    }
+
+    /// The screen feed of this participant, who is sharing their screen.
+    func screenFeed() -> CallParticipant {
+        CallParticipant(
+            id: identity, feed: .screen,
+            displayName: displayName, isCameraEnabled: true,
+            isMicrophoneEnabled: isMicrophoneEnabled, isSpeaking: false,
+            isUnmapped: isUnmapped, exposesE2EE: exposesE2EE)
+    }
+
+    /// Never part of a LiveKit identity, which is base64 (MSC4195).
+    private static let screenSuffix = "|screen"
 }
 
 /// A selectable camera input known to the system (built-in, external/USB, or
@@ -135,12 +187,13 @@ protocol CallViewModelProtocol: AnyObject, Observable {
     /// underlying video track becomes available.
     var videoTrackRevision: UInt { get }
 
-    /// Connects to the call using the provided LiveKit server URL and JWT token.
-    ///
-    /// - Parameters:
-    ///   - url: The WebSocket URL of the LiveKit server (e.g. `"wss://livekit.example.com"`).
-    ///   - token: A signed JWT granting access to the room.
-    func connect(url: String, token: String, sfuServiceURL: String) async throws
+    /// The connection banner to show over the call (offline, reconnecting,
+    /// or a brief "Reconnected"), or nil when the connection is healthy.
+    var connectionNotice: CallConnectionNotice? { get }
+
+    /// Joins the call: publishes our membership, connects to the call's
+    /// SFUs, installs encryption keys, then starts media.
+    func connect() async throws
 
     /// Disconnects from the call and cleans up media resources.
     func disconnect() async
@@ -180,10 +233,23 @@ protocol CallViewModelProtocol: AnyObject, Observable {
     /// Toggles the local microphone on or off.
     func toggleMicrophone() async throws
 
-    /// Returns a SwiftUI view that renders the video track of the given participant,
-    /// or `nil` if the participant has no active video track or is not found.
+    /// Whether the local user is sharing their screen.
+    var isLocalScreenShareEnabled: Bool { get }
+
+    /// Whether Presenter Overlay is on, putting the local user's camera
+    /// into their shared screen.
+    var isPresenterOverlayOn: Bool { get }
+
+    /// Stops sharing, or starts: presents the system picker and shares the
+    /// chosen display, window or app once the user picks one. Sharing can
+    /// also end from the macOS menu bar, which ``isLocalScreenShareEnabled``
+    /// reflects.
+    func toggleScreenShare() async throws
+
+    /// Returns a SwiftUI view that renders the video track of the given feed,
+    /// or `nil` if the feed has no active video track or is not found.
     ///
-    /// - Parameter participantID: The ``CallParticipant/id`` of the participant to render.
+    /// - Parameter participantID: The ``CallParticipant/id`` of the feed to render.
     func makeVideoView(for participantID: String) -> AnyView?
 
     /// Returns the aspect ratio (width / height) of the participant's currently
