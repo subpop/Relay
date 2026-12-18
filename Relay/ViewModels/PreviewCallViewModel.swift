@@ -28,6 +28,7 @@ final class PreviewCallViewModel: CallViewModelProtocol {
     var isLocalMicrophoneEnabled: Bool = false
     var localParticipantID: String? = nil
     var videoTrackRevision: UInt = 0
+    var connectionNotice: CallConnectionNotice? = nil
     var connectingPhase: String? = nil
     var availableCameras: [CameraDevice] = [
         CameraDevice(id: "builtin", name: "FaceTime HD Camera", kind: .builtIn),
@@ -40,7 +41,7 @@ final class PreviewCallViewModel: CallViewModelProtocol {
     ]
     var selectedAudioInputID: String? = "builtin-mic"
 
-    func connect(url: String, token: String, sfuServiceURL: String) async throws {
+    func connect() async throws {
         state = .connecting
         try? await Task.sleep(for: .milliseconds(800))
         isLocalCameraEnabled = true
@@ -60,6 +61,14 @@ final class PreviewCallViewModel: CallViewModelProtocol {
                 isCameraEnabled: false,
                 isMicrophoneEnabled: true,
                 isSpeaking: false
+            ),
+            CallParticipant(
+                id: "@sip:matrix.org",
+                displayName: "Phone Bridge",
+                isCameraEnabled: false,
+                isMicrophoneEnabled: true,
+                isSpeaking: false,
+                exposesE2EE: true
             )
         ]
         state = .connected

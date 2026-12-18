@@ -357,6 +357,7 @@ final class RelayClient {
     @ObservationIgnored private var verificationService: RelayVerificationService?
     @ObservationIgnored private let roomStore = RelayRoomStore()
     @ObservationIgnored private var roomOperations: RelayRoomOperations?
+    @ObservationIgnored private var callService: RelayCallService?
     var storeWriter: MatrixStoreWriter? { roomStore.writer }
     var storeReader: MatrixStoreReader? { roomStore.reader }
     /// Rooms whose stored image packs were reconciled with server state this session.
@@ -390,6 +391,14 @@ final class RelayClient {
     /// traffic. Observed separately from `roomRevisions` so typing
     /// storms don't trigger full timeline re-renders.
     var typingRevisions: [String: UInt64] = [:]
+    /// Per-room revision counters for what call availability depends on:
+    /// the room's `m.rtc.slot`, power levels, encryption, the user's
+    /// membership, and call memberships. The Call button and the
+    /// inspector's Calls setting observe this rather than `roomRevisions`,
+    /// so messages and receipts don't re-evaluate calls.
+    var callStateRevisions: [String: UInt64] = [:]
+    /// Bumped when the homeserver's MatrixRTC support verdict changes.
+    var rtcSupportRevision: UInt64 = 0
     /// Secret storage for the session blob and crypto material.
     /// Injected so tests can substitute an ephemeral store: the
     /// default live keychain is shared with the running app, and a
@@ -600,6 +609,8 @@ final class RelayClient {
         verificationService?.stop()
         verificationService = nil
         roomOperations = nil
+        callService?.stop()
+        callService = nil
         authState = .loggedOut
         remoteSignOutNoticed = false
         advertisedUploadLimit = nil
@@ -624,6 +635,7 @@ final class RelayClient {
         cachedInvitedRooms = []
         roomRevisions = [:]
         typingRevisions = [:]
+        callStateRevisions = [:]
         pendingJoinedRoomHistoryBackfills = []
         for task in joinedRoomHistoryBackfillTasks.values {
             task.cancel()
@@ -1595,37 +1607,85 @@ final class RelayClient {
 
     // MARK: - Calls
 
-    /// Joins the MatrixRTC call in `roomId` and returns a LiveKit-backed
-    /// view model for it.
-    ///
-    /// Publishes our `m.call.member` state event and mints SFU credentials
-    /// before returning; the caller drives `connect(url:token:sfuServiceURL:)`
-    /// with the credentials from the join. Membership failures propagate to
-    /// the caller — most commonly M_FORBIDDEN when the room's power levels
-    /// don't let ordinary members send `m.call.member` (Relay-created rooms
-    /// set the override at creation).
-    func prepareCall(roomId: String) async throws -> CallViewModel {
-        guard let client else { throw RelayError.notLoggedIn }
+    /// Enable calls in `roomId` (see `RelayCallService.openCallSlot`).
+    func openCallSlot(roomId: String) async throws {
+        guard let callService else { throw RelayError.notLoggedIn }
         let matrixRoomId = RoomId(unchecked: roomId)
-        let session = RTCCallSession(client: client)
-        let joined: JoinedCall
-        do {
-            joined = try await session.join(roomId: matrixRoomId)
-        } catch {
-            RelayLog.calls.error(
-                "Call join failed room=\(roomId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
-            throw error
+        try await callService.openCallSlot(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+        // Wake views that read the slot (Call button, inspector) now.
+        bumpRevision(matrixRoomId)
+        bumpCallState(matrixRoomId)
+    }
+
+    /// Turn calls off in `roomId` (see `RelayCallService.closeCallSlot`).
+    func closeCallSlot(roomId: String) async throws {
+        guard let callService else { throw RelayError.notLoggedIn }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        try await callService.closeCallSlot(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+        // Wake views that read the slot (Call button, inspector) now.
+        bumpRevision(matrixRoomId)
+        bumpCallState(matrixRoomId)
+    }
+
+    /// Whether calls are on in `roomId` and whether the local user may
+    /// turn them on or off (see `RelayCallService.callSetting`).
+    func callSetting(roomId: String) async -> CallSetting? {
+        await callService?.callSetting(roomId: RoomId(unchecked: roomId), reader: storeReader)
+    }
+
+    /// Whether a call can be started or joined in `roomId`, and why not
+    /// (see `RelayCallService.callAvailability`).
+    func callAvailability(roomId: String) async -> RTCCallAvailability {
+        guard let callService else { return .serverUnsupported }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        return await callService.callAvailability(
+            roomId: matrixRoomId, reader: storeReader,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
+    /// Who is already in `roomId`'s call, as the Call button's join
+    /// choice (see `RelayCallService.callJoinChoice`).
+    func callJoinChoice(roomId: String) async -> CallJoinChoice {
+        guard let callService else { return CallJoinChoice(memberIntents: []) }
+        let matrixRoomId = RoomId(unchecked: roomId)
+        return await callService.callJoinChoice(
+            roomId: matrixRoomId,
+            roomIsEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false)
+    }
+
+    /// A view model for a MatrixRTC call in `roomId`, joining with
+    /// `intent`'s media. Joining happens in `CallViewModel.connect()`,
+    /// which subscribes to the coordinator's events before joining so no
+    /// key or snapshot is missed.
+    func prepareCall(roomId: String, intent: CallApplication.Intent) async throws -> CallViewModel {
+        guard let callService, let client, let userId = client.userId else {
+            throw RelayError.notLoggedIn
         }
-        guard let userId = client.userId else { throw RelayError.notLoggedIn }
-        let deviceId = await client.session.deviceId
-        let isEncrypted = storedRoom(matrixRoomId)?.isEncrypted ?? false
+        let matrixRoomId = RoomId(unchecked: roomId)
+        let application = CallViewModel.initialApplication(intent: intent)
+        let coordinator = try await callService.makeCoordinator(
+            roomId: matrixRoomId, application: application,
+            refreshMembers: { [weak self] roomId in
+                await self?.refreshRoomMembers(roomId: roomId)
+            })
         return CallViewModel(
-            session: session,
-            joined: joined,
+            coordinator: coordinator,
+            application: application,
             roomId: roomId,
-            isRoomEncrypted: isEncrypted,
+            isRoomEncrypted: storedRoom(matrixRoomId)?.isEncrypted ?? false,
             localUserId: userId.value,
-            localDeviceId: deviceId.value)
+            displayName: { [weak self] user in
+                self?.storedRoom(matrixRoomId)?.memberDetails[user]?.displayname
+            },
+            onEnd: { [weak self] in
+                self?.callService?.endCall(roomId: matrixRoomId)
+            },
+            isNetworkConnected: { [weak self] in self?.isNetworkConnected ?? true },
+            networkHealth: { [transport = client.transport] in await transport.networkHealth })
     }
 
     // MARK: - Room Administration
@@ -2392,6 +2452,10 @@ final class RelayClient {
     /// Bump one room's revision so its timeline refreshes. Used after
     /// local-only store mutations (e.g. read markers) that change
     /// rendered state without a sync delta to announce them.
+    private func bumpCallState(_ roomId: RoomId) {
+        callStateRevisions[roomId.value, default: 0] += 1
+    }
+
     func bumpRevision(_ roomId: RoomId) {
         roomRevisions[roomId.value, default: 0] += 1
     }
@@ -2403,6 +2467,9 @@ final class RelayClient {
         self.client = client
         verificationService = RelayVerificationService(client: client)
         roomOperations = RelayRoomOperations(client: client)
+        callService = RelayCallService(client: client, onSupportChange: { [weak self] in
+            self?.rtcSupportRevision += 1
+        })
         authState = .loggedIn(userId: userId)
         remoteSignOutNoticed = false
         resetActivityState()
@@ -2863,6 +2930,16 @@ final class RelayClient {
             "joined rooms \(delta.joined.count)")
         defer { syncSignposter.endInterval("handleSyncDelta", state) }
         syncStats.record(delta: delta)
+        callService?.refreshActiveCall(changedRooms: delta.joined.keys)
+        let ownUserId = client?.userId
+        for (roomId, joined) in delta.joined
+        where RelayCallService.touchesCallState(joined, userId: ownUserId) {
+            bumpCallState(roomId)
+        }
+        for roomId in Array(delta.invited.keys) + Array(delta.left.keys) {
+            bumpCallState(roomId)
+        }
+        callService?.refreshStaleSupport()
         // The writer's change stream refreshes room snapshots; revisions
         // wake timelines independently of that work.
         for roomId in delta.joined.keys {
@@ -3178,6 +3255,9 @@ final class RelayClient {
             })
         {
             await typingTracker.setLocalUser(client.userId)
+            if let reader = roomStore.reader, let writer = roomStore.writer {
+                callService?.attachStore(reader: reader, writer: writer)
+            }
         }
     }
 
@@ -3379,6 +3459,7 @@ final class RelayClient {
         guard let userId = client.userId,
                MatrixStore.databaseURL(for: userId) != nil else { return }
         roomStore.reset(userId: userId)
+        callService?.detachStore()
         await typingTracker.setLocalUser(nil)
         guard self.client === client else { return }
         imagePackRefreshedRooms = []
@@ -3389,6 +3470,7 @@ final class RelayClient {
         cachedInvitedRooms = []
         roomRevisions = [:]
         typingRevisions = [:]
+        callStateRevisions = [:]
         spaceChildIds = [:]
     }
 

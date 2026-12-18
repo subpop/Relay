@@ -14,6 +14,7 @@
 
 import Intents
 import MatrixKit
+import MatrixRTC
 import os
 import RelayShared
 import SwiftUI
@@ -55,6 +56,7 @@ struct RelayApp: App {
         .defaultSize(width: 880, height: 560)
         .commands {
             FileMenuCommands(appActions: appActions)
+            CallMenuCommands(appActions: appActions)
             EditLastMessageCommand(appActions: appActions)
             SearchCommand(appActions: appActions)
             QuickSwitchCommand(appActions: appActions)
@@ -107,6 +109,9 @@ struct RelayApp: App {
                 .environment(\.callManager, callManager)
                 .preferredColorScheme(appearanceMode.colorScheme)
         }
+        // Only a started call opens this window; a Window menu item would
+        // open it empty.
+        .commandsRemoved()
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .defaultSize(width: 360, height: 540)
@@ -362,6 +367,18 @@ final class AppActions {
     /// it on disappear, so the command graph never republishes per render
     /// (which tore down the open Window menu on Tahoe).
     var editLastMessageTarget: EditLastMessageTarget?
+    /// The selected room's call command titles, published by ``MainView``;
+    /// nil when there's no room to call from or a call is already active.
+    var callCommandTitles: CallCommandTitles?
+    /// Set by a call command; ``MainView`` handles it and clears it.
+    var requestedCallIntent: CallApplication.Intent?
+}
+
+/// The File menu's call command titles, matching the Call button's choices
+/// (e.g. "Start Video Call" or "Join with Video").
+struct CallCommandTitles: Equatable {
+    var video: String
+    var audio: String
 }
 
 /// The focused timeline's edit-last-message action, published through
@@ -415,6 +432,38 @@ struct FileMenuCommands: Commands {
             }
             .keyboardShortcut("d", modifiers: [.command, .shift])
         }
+    }
+}
+
+// MARK: - Call Commands
+
+/// Adds the selected room's call commands to the File menu, so the
+/// toolbar's Call button is also reachable from the menu bar. They take the
+/// same path as the button: when calls can't be made in the room, they show
+/// its explanation.
+struct CallMenuCommands: Commands {
+    let appActions: AppActions
+
+    var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Divider()
+            Button(titles.video) {
+                appActions.requestedCallIntent = .video
+            }
+            .disabled(appActions.callCommandTitles == nil)
+            Button(titles.audio) {
+                appActions.requestedCallIntent = .audio
+            }
+            .disabled(appActions.callCommandTitles == nil)
+        }
+    }
+
+    /// The published titles, or the "Start" titles while disabled.
+    private var titles: CallCommandTitles {
+        appActions.callCommandTitles ?? {
+            let choice = CallJoinChoice(memberIntents: [])
+            return CallCommandTitles(video: choice.title(for: .video), audio: choice.title(for: .audio))
+        }()
     }
 }
 

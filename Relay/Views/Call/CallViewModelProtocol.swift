@@ -41,19 +41,31 @@ struct CallParticipant: Identifiable, Sendable, Equatable {
     let isMicrophoneEnabled: Bool
     /// Whether the participant is currently speaking.
     let isSpeaking: Bool
+    /// Whether no call member matches this participant: a stream the
+    /// MatrixRTC session cannot account for (MSC4143 asks clients to flag
+    /// these, as they may be eavesdroppers or impersonators).
+    let isUnmapped: Bool
+    /// Whether the participant's client discloses `m.exposes_e2ee`
+    /// (MSC4196): it bridges decrypted call media elsewhere, such as a
+    /// phone network, so the call is not end-to-end encrypted for them.
+    let exposesE2EE: Bool
 
     init(
         id: String,
         displayName: String?,
         isCameraEnabled: Bool,
         isMicrophoneEnabled: Bool,
-        isSpeaking: Bool
+        isSpeaking: Bool,
+        isUnmapped: Bool = false,
+        exposesE2EE: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
         self.isCameraEnabled = isCameraEnabled
         self.isMicrophoneEnabled = isMicrophoneEnabled
         self.isSpeaking = isSpeaking
+        self.isUnmapped = isUnmapped
+        self.exposesE2EE = exposesE2EE
     }
 }
 
@@ -135,12 +147,13 @@ protocol CallViewModelProtocol: AnyObject, Observable {
     /// underlying video track becomes available.
     var videoTrackRevision: UInt { get }
 
-    /// Connects to the call using the provided LiveKit server URL and JWT token.
-    ///
-    /// - Parameters:
-    ///   - url: The WebSocket URL of the LiveKit server (e.g. `"wss://livekit.example.com"`).
-    ///   - token: A signed JWT granting access to the room.
-    func connect(url: String, token: String, sfuServiceURL: String) async throws
+    /// The connection banner to show over the call (offline, reconnecting,
+    /// or a brief "Reconnected"), or nil when the connection is healthy.
+    var connectionNotice: CallConnectionNotice? { get }
+
+    /// Joins the call: publishes our membership, connects to the call's
+    /// SFUs, installs encryption keys, then starts media.
+    func connect() async throws
 
     /// Disconnects from the call and cleans up media resources.
     func disconnect() async
