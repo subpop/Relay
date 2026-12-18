@@ -119,10 +119,12 @@ struct InspectorSecurityTab: View {
             SecurityStatusRow(
                 icon: details.isEncrypted ? "lock.fill" : "lock.open",
                 color: details.isEncrypted ? .green : .orange,
-                title: details.isEncrypted ? "End-to-End Encrypted" : "Not Encrypted",
+                title: details.isEncrypted
+                    ? String(localized: "End-to-End Encrypted", comment: "Room encryption status: encryption is on")
+                    : String(localized: "Not Encrypted", comment: "Room encryption status: encryption is off"),
                 detail: details.isEncrypted
-                    ? "Messages are secured with end-to-end encryption."
-                    : "Messages are not encrypted and may be visible to the server."
+                    ? String(localized: "Messages are secured with end-to-end encryption.", comment: "Room encryption status detail when encrypted")
+                    : String(localized: "Messages are not encrypted and may be visible to the server.", comment: "Room encryption status detail when not encrypted")
             )
             .padding(.vertical, 2)
         } label: {
@@ -160,10 +162,12 @@ struct InspectorSecurityTab: View {
                 SecurityStatusRow(
                     icon: details.isPublic ? "globe" : "eye.slash",
                     color: details.isPublic ? .blue : .secondary,
-                    title: details.isPublic ? "Public Directory" : "Private",
+                    title: details.isPublic
+                        ? String(localized: "Public Directory", comment: "Directory status: listed in the public directory")
+                        : String(localized: "Private", comment: "Directory status: not listed in the public directory"),
                     detail: details.isPublic
-                        ? "This room appears in the public directory."
-                        : "This room is hidden from the public directory."
+                        ? String(localized: "This room appears in the public directory.", comment: "Room directory status detail when listed")
+                        : String(localized: "This room is hidden from the public directory.", comment: "Room directory status detail when not listed")
                 )
                 .padding(.vertical, 2)
             }
