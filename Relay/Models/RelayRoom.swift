@@ -51,6 +51,8 @@ struct RelayRoom: Identifiable, Hashable, Sendable {
     var isFavourite = false
     var isEncrypted = false
     var isDirect = false
+    /// Counterpart named by our `m.direct` account data, when available.
+    var directPeerId: UserId?
     var successorRoomId: String?
     var inviterId: UserId?
     var pinnedEventIds: [String] = []
@@ -78,10 +80,13 @@ struct RelayRoom: Identifiable, Hashable, Sendable {
     var presentingAvatarURL: MXCURI? {
         if let avatarURL { return avatarURL }
         guard presentsAsDirect else { return nil }
+        if let directPeerId {
+            return memberDetails[directPeerId]?.avatarUrl.flatMap { try? MXCURI($0) }
+        }
         return memberDetails
-            .first { $0.key != localUserId && $0.value.membership == .join }?
-            .value.avatarUrl
-            .flatMap { try? MXCURI($0) }
+            .filter { $0.key != localUserId && $0.value.membership == .join }
+            .sorted { ($0.value.displayname ?? $0.key.value) < ($1.value.displayname ?? $1.key.value) }
+            .first?.value.avatarUrl.flatMap { try? MXCURI($0) }
     }
 
     /// Display name of the invite sender, if known.

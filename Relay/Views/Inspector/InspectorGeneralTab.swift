@@ -160,7 +160,7 @@ struct InspectorGeneralTab: View {
     private func headerSection(_ details: RoomDetails) -> some View {
         VStack(spacing: 6) {
             // Avatar with overlay controls
-            AvatarView(name: details.name ?? details.id.value, mxcURL: details.avatarURL?.value, size: 80)
+            AvatarView(name: viewModel.presentingName, mxcURL: viewModel.presentingAvatarURL?.value, size: 80)
                 .shadow(color: .black.opacity(0.1), radius: 4, y: 2)
                 .badge(at: .bottomTrailing) {
                     if isEditing, canEditAvatar {
@@ -214,7 +214,7 @@ struct InspectorGeneralTab: View {
             if !isEditing {
                 ShareLink(
                     item: matrixToURL(for: details),
-                    preview: SharePreview(details.name ?? details.id.value)
+                    preview: SharePreview(viewModel.presentingName)
                 ) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.callout)
@@ -231,7 +231,7 @@ struct InspectorGeneralTab: View {
 
     private func readOnlyFields(_ details: RoomDetails) -> some View {
         Group {
-            Text(details.name ?? details.id.value)
+            Text(viewModel.presentingName)
                 .font(.title3)
                 .bold()
 
@@ -264,7 +264,7 @@ struct InspectorGeneralTab: View {
                     .font(.callout)
                     .multilineTextAlignment(.center)
             } else {
-                Text(details.name ?? details.id.value)
+                Text(viewModel.presentingName)
                     .font(.title3)
                     .bold()
             }

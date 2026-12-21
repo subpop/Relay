@@ -79,10 +79,6 @@ final class RelayRoomOperations {
             ]
         }
         let roomId = try await client.createRoom(request)
-        // Creation cannot be retried if m.direct bookkeeping fails.
-        if isDirect, let userId = client.userId {
-            await recordDirectRoom(roomId, for: userId)
-        }
         return roomId.value
     }
 
@@ -107,9 +103,7 @@ final class RelayRoomOperations {
             "events": .object(["org.matrix.msc3401.call.member": .int(0)])
         ]
         let roomId = try await client.createRoom(request)
-        if let selfId = client.userId {
-            await recordDirectRoom(roomId, for: selfId)
-        }
+        await recordDirectRoom(roomId, for: peerId)
         return roomId.value
     }
 
@@ -124,9 +118,9 @@ final class RelayRoomOperations {
         })?.roomId
     }
 
-    private func recordDirectRoom(_ roomId: RoomId, for userId: UserId) async {
+    private func recordDirectRoom(_ roomId: RoomId, for peerId: UserId) async {
         do {
-            try await client.accountData.setDirectRoom(roomId, for: userId, isDirect: true)
+            try await client.accountData.setDirectRoom(roomId, for: peerId, isDirect: true)
         } catch {
             RelayLog.messaging.warning(
                 "m.direct record failed for \(roomId.value, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")

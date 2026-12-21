@@ -31,7 +31,9 @@ private nonisolated let roomIndexSignposter = OSSignposter(
 actor RoomIndexBuilder {
     private var context: ModelContext
     private let localUser: UserId?
+    private let reader: MatrixStoreReader
     private var roomsById: [String: RelayRoom] = [:]
+    private var directPeersByRoom: [RoomId: [UserId]] = [:]
     private var parentSpaceIdsByRoom: [String: Set<RoomId>] = [:]
     private var cachedSpaceChildren: [RoomId: Set<RoomId>] = [:]
     private var hasSnapshot = false
@@ -39,6 +41,7 @@ actor RoomIndexBuilder {
     init(container: ModelContainer, localUser: UserId?) {
         context = ModelContext(container)
         self.localUser = localUser
+        reader = MatrixStoreReader(modelContainer: container, localUser: localUser)
     }
 
     /// Rebuild every room snapshot. Bounded queries only: full-table
@@ -55,6 +58,7 @@ actor RoomIndexBuilder {
         let allMembers = (try? context.fetch(FetchDescriptor<SDRoomMember>())) ?? []
         let membersByRoom = Dictionary(grouping: allMembers, by: \.roomId)
         let allEdges = (try? context.fetch(FetchDescriptor<SDRoomEdge>())) ?? []
+        directPeersByRoom = (try? reader.directPeersByRoom()) ?? [:]
         cachedSpaceChildren = Self.spaceChildrenByParent(rows: rooms, edges: allEdges)
         parentSpaceIdsByRoom = Self.parentSpaceIdsByRoom(in: allEdges)
         roomsById = [:]
@@ -66,7 +70,8 @@ actor RoomIndexBuilder {
                 parentSpaceIds: parentSpaceIdsByRoom[row.roomId] ?? [],
                 newestEventId: try? newestEventId(roomId: row.roomId),
                 newestMessage: newestMessage(roomId: row.roomId),
-                localUser: localUser)
+                localUser: localUser,
+                directPeerIds: directPeersByRoom[RoomId(unchecked: row.roomId)] ?? [])
             if room.membership == .join || room.membership == .invite {
                 roomsById[row.roomId] = room
             }
@@ -108,7 +113,8 @@ actor RoomIndexBuilder {
                 parentSpaceIds: parentSpaceIdsByRoom[id] ?? [],
                 newestEventId: try newestEventId(roomId: id),
                 newestMessage: newestMessage(roomId: id),
-                localUser: localUser)
+                localUser: localUser,
+                directPeerIds: directPeersByRoom[RoomId(unchecked: row.roomId)] ?? [])
             if room.membership == .join || room.membership == .invite {
                 roomsById[id] = room
             } else {
@@ -143,7 +149,8 @@ actor RoomIndexBuilder {
         parentSpaceIds: Set<RoomId> = [],
         newestEventId: String? = nil,
         newestMessage: MessageEvent? = nil,
-        localUser: UserId? = nil
+        localUser: UserId? = nil,
+        directPeerIds: [UserId] = []
     ) -> RelayRoom {
         var room = RelayRoom(
             roomId: RoomId(unchecked: row.roomId),
@@ -179,8 +186,12 @@ actor RoomIndexBuilder {
             })
         room.memberCount = members.count
         room.joinedMemberCount = row.joinedMemberCount
+        room.directPeerId = directPeerIds.first { $0 != localUser }
         room.displayName = MatrixStoreReader.displayName(
             room: row, members: members, localUser: localUser?.value)
+        if row.name == nil, let peerId = room.directPeerId {
+            room.displayName = room.memberDetails[peerId]?.displayname ?? peerId.value
+        }
         let decoder = JSONDecoder()
         if let data = row.pinnedEventIds,
            let ids = try? decoder.decode([String].self, from: data) {

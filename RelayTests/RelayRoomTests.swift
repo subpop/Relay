@@ -157,6 +157,32 @@ struct RelayRoomTests {
         #expect(room.presentingAvatarURL?.value == "mxc://example.com/avatar")
     }
 
+    @Test func directPeerWinsOverOtherMembersForNameAndAvatar() {
+        let me = UserId(unchecked: "@me:example.com")
+        let peer = UserId(unchecked: "@peer:example.com")
+        let row = SDRoom(
+            roomId: "!dm:example.com", membership: Membership.join.rawValue,
+            isDirect: true)
+        let members = [
+            SDRoomMember(roomId: row.roomId, userId: me.value,
+                         membership: Membership.join.rawValue),
+            SDRoomMember(roomId: row.roomId, userId: "@bot:example.com",
+                         membership: Membership.join.rawValue, displayname: "A Bot",
+                         avatarUrl: "mxc://example.com/bot"),
+            SDRoomMember(roomId: row.roomId, userId: peer.value,
+                         membership: Membership.join.rawValue, displayname: "Zed",
+                         avatarUrl: "mxc://example.com/peer"),
+        ]
+        let room = RoomIndexBuilder.relayRoom(
+            row: row, members: members, localUser: me, directPeerIds: [peer])
+        #expect(room.displayName == "Zed")
+        #expect(room.presentingAvatarURL?.value == "mxc://example.com/peer")
+
+        var missingPeerAvatar = room
+        missingPeerAvatar.memberDetails[peer]?.avatarUrl = nil
+        #expect(missingPeerAvatar.presentingAvatarURL == nil)
+    }
+
     @Test func roomAvatarWinsOverPeerAvatar() {
         var room = self.room()
         room.avatarURL = try? MXCURI("mxc://example.com/room")

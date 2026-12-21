@@ -26,6 +26,35 @@ final class TimelineInspectorViewModel {
     var details: RoomDetails?
     var isLoading = true
 
+    /// Presentation fallbacks do not change the room's editable state.
+    var presentingName: String {
+        guard let details else { return roomId }
+        if let name = details.name, !name.isEmpty { return name }
+        guard details.isDirect, let room = client?.storedRoom(details.id) else {
+            return details.id.value
+        }
+        if let peerId = room.directPeerId,
+           let member = details.members.first(where: { $0.userId == peerId }),
+           let name = member.displayName {
+            return name
+        }
+        return room.displayName
+    }
+
+    var presentingAvatarURL: MXCURI? {
+        guard let details else { return nil }
+        if let avatarURL = details.avatarURL { return avatarURL }
+        guard details.isDirect, let room = client?.storedRoom(details.id) else { return nil }
+        if let peerId = room.directPeerId {
+            return details.members.first(where: { $0.userId == peerId })?.avatarURL
+                ?? room.presentingAvatarURL
+        }
+        return details.members
+            .filter { $0.userId != room.localUserId }
+            .sorted { ($0.displayName ?? $0.id) < ($1.displayName ?? $1.id) }
+            .first?.avatarURL ?? room.presentingAvatarURL
+    }
+
     /// Human-readable load failure, when details could not be resolved.
     var loadError: String?
 

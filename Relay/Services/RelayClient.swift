@@ -747,11 +747,12 @@ final class RelayClient {
         // Spec invitee behavior: an invite carrying `is_direct` auto-marks
         // the room in our own `m.direct`. Best effort so a bookkeeping
         // failure can never reject an accepted invite.
-        let directInvite: Bool = {
+        let directInvitePeer: UserId? = {
             guard let invited = invitedRooms.first(where: { $0.roomId.value == roomId }),
                 let localUser = invited.localUserId
-            else { return false }
+            else { return nil }
             return invited.memberDetails[localUser]?.isDirect == true
+                ? invited.inviterId : nil
         }()
         pendingJoinedRoomHistoryBackfills.insert(roomId)
         do {
@@ -769,12 +770,12 @@ final class RelayClient {
                 let requiredState = SlidingSyncClient.defaultLists["main"]?.requiredState
                 await client.slidingSync.subscribe(joinedRoomId, requiredState: requiredState)
             }
-            if directInvite, let userId = client.userId {
+            if let directInvitePeer {
                 let accountData = client.accountData
                 Task {
                     do {
                         try await accountData.setDirectRoom(
-                            joinedRoomId, for: userId, isDirect: true)
+                            joinedRoomId, for: directInvitePeer, isDirect: true)
                     } catch {
                         RelayLog.messaging.warning(
                             "m.direct auto-mark failed for \(roomId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
@@ -2095,8 +2096,8 @@ final class RelayClient {
     ///
     /// Returns the ID of an existing joined DM whose members are exactly
     /// this user and the local user. Otherwise creates a new private,
-    /// encrypted DM room, invites the user, and records the room in our
-    /// own `m.direct` (best effort, like ``createRoom(isDirect:)``).
+    /// encrypted DM room, invites the user, and records the room under
+    /// their user ID in our own `m.direct` (best effort).
     func createDirectMessage(userId: String) async throws -> String {
         guard let roomOperations else { throw RelayError.notLoggedIn }
         return try await roomOperations.createDirectMessage(userId: userId, joinedRooms: rooms)

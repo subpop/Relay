@@ -761,7 +761,7 @@ private struct ToolbarRoomLabel: View {
             if let room {
                 AvatarView(
                     name: room.displayName,
-                    mxcURL: room.avatarURL?.value,
+                    mxcURL: room.presentingAvatarURL?.value,
                     size: avatarSize)
                 .fixedSize()
 
