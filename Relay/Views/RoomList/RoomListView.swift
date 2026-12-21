@@ -374,6 +374,7 @@ private struct JoinedRoomListRow: View {
                     systemImage: room.isFavourite ? "star.slash" : "star",
                     action: onToggleFavourite
                 )
+                Button("Mark as Read", action: onMarkAsRead)
                 Divider()
                 Button("Leave", systemImage: "door.right.hand.open", role: .destructive, action: onLeave)
             }
