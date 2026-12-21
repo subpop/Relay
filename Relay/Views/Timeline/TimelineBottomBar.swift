@@ -35,6 +35,11 @@ struct TimelineBottomBar: View {
 
     @State private var isJoiningSuccessor = false
 
+    private var roomComposeMode: ComposeMode {
+        RoomBehaviorStore.shared.overrides(for: roomId).composeMode
+            .flatMap(ComposeMode.init(rawValue:)) ?? .richText
+    }
+
     var body: some View {
         Group {
             if successorRoomId != nil {
@@ -47,6 +52,12 @@ struct TimelineBottomBar: View {
             proxy.size.height
         } action: { height in
             onHeightChanged(height)
+        }
+        .onChange(of: roomComposeMode, initial: true) { _, newMode in
+            compose.defaultMode = newMode
+            if !compose.hasContent && compose.editingMessage == nil {
+                compose.mode = newMode
+            }
         }
     }
 

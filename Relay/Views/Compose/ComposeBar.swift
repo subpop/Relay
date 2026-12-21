@@ -47,7 +47,7 @@ struct ComposeBar: View {
     @State private var mentionSuggestionsHeight: CGFloat = 0
 
     var body: some View {
-        GlassEffectContainer {
+        GlassEffectContainer(spacing: 4) {
             HStack(alignment: .bottom, spacing: 8) {
                 actionButtons
                 composeContent
@@ -121,6 +121,7 @@ struct ComposeBar: View {
         ComposeBarContent(
             compose: compose,
             mentionSuggestionsHeight: $mentionSuggestionsHeight,
+            roomId: roomId.value,
             onSend: onSend
         )
     }
@@ -138,123 +139,276 @@ struct ComposeBar: View {
 private struct ComposeBarContent: View {
     @Bindable var compose: ComposeViewModel
     @Binding var mentionSuggestionsHeight: CGFloat
+    let roomId: String
     @Environment(RelayClient.self) private var client
+    @Environment(AppActions.self) private var appActions
     @State private var textViewHeight: CGFloat = MessageTextScale.baseFontSize * 1.2 + 16
+    @State private var pendingMode: ComposeMode?
+    @State private var isShowingLinkPrompt = false
+    @State private var linkAddress = ""
     var onSend: () async -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if !compose.attachments.isEmpty {
-                AttachmentStagingView(compose: compose)
-            }
-
-            if compose.editingMessage != nil {
-                ReplyEditBanner(
-                    label: "Editing Message",
-                    systemImage: "pencil"
-                ) {
-                    withAnimation(.spring(duration: 0.35, bounce: 0.15)) {
-                        compose.cancelEdit()
+        VStack(spacing: 8) {
+            if compose.mode == .richText {
+                ComposeFormattingBar(activeFormats: compose.activeFormats) { format in
+                    if format == .link {
+                        linkAddress = ""
+                        isShowingLinkPrompt = true
+                    } else {
+                        compose.formatSelectionHandler?(format, nil)
                     }
                 }
+                .glassEffect(in: .capsule)
             }
 
-            HStack(alignment: .center, spacing: 0) {
-                ComposeTextView(
-                    text: $compose.text,
-                    mentionQuery: $compose.mentionQuery,
-                    roomMentionQuery: $compose.roomMentionQuery,
-                    insertMentionHandler: $compose.insertMentionHandler,
-                    insertRoomMentionHandler: $compose.insertRoomMentionHandler,
-                    showEmojiPaletteHandler: $compose.showEmojiPaletteHandler,
-                    onSubmit: {
-                        if compose.hasContent {
-                            Task { await onSend() }
-                        }
-                    },
-                    onCancel: compose.editingMessage != nil || compose.replyingTo != nil ? {
+            VStack(alignment: .leading, spacing: 0) {
+                if !compose.attachments.isEmpty {
+                    AttachmentStagingView(compose: compose)
+                }
+
+                if compose.editingMessage != nil {
+                    ReplyEditBanner(
+                        label: "Editing Message",
+                        systemImage: "pencil"
+                    ) {
                         withAnimation(.spring(duration: 0.35, bounce: 0.15)) {
-                            if compose.editingMessage != nil {
-                                compose.cancelEdit()
-                            } else {
-                                compose.cancelReply()
-                            }
+                            compose.cancelEdit()
                         }
-                    } : nil,
-                    onHeightChange: { textViewHeight = $0 },
-                    onMentionNavigateUp: {
-                        compose.mentionSelectedIndex = max(
-                            0, compose.mentionSelectedIndex - 1
-                        )
-                    },
-                    onMentionNavigateDown: {
-                        compose.mentionSelectedIndex += 1
-                    },
-                    onMentionConfirm: {
-                        if compose.roomMentionQuery != nil {
-                            return compose.confirmSelectedRoom(from: client.rooms)
-                        }
-                        return compose.confirmSelectedMention()
-                    },
-                    shouldFocus: $compose.shouldFocusTextField
-                )
-                .frame(height: textViewHeight)
-                .overlay(alignment: .topLeading) {
-                    if compose.text.isEmpty {
-                        // Placeholder positioned to match textContainerInset (8, 8)
-                        // plus lineFragmentPadding (4).
-                        Text("Message")
-                            .foregroundStyle(.placeholder)
-                            .padding(.leading, 12)
-                            .padding(.top, 8)
-                            .allowsHitTesting(false)
                     }
                 }
-                ComposeSendButton(
-                    isVisible: compose.hasContent,
-                    isReplying: compose.replyingTo != nil
-                ) {
-                    Task { await onSend() }
+
+                HStack(alignment: .center, spacing: 0) {
+                    ComposeModeMenu(mode: compose.mode) { mode in
+                        guard mode != compose.mode else { return }
+                        if compose.hasContent {
+                            pendingMode = mode
+                        } else {
+                            compose.chooseMode(mode, for: roomId)
+                        }
+                    }
+                    .padding(.leading, 8)
+
+                    ComposeTextView(
+                        text: $compose.text,
+                        richText: $compose.richText,
+                        activeFormats: $compose.activeFormats,
+                        mode: compose.mode,
+                        snapshotRichTextHandler: $compose.snapshotRichTextHandler,
+                        formatSelectionHandler: $compose.formatSelectionHandler,
+                        mentionQuery: $compose.mentionQuery,
+                        roomMentionQuery: $compose.roomMentionQuery,
+                        insertMentionHandler: $compose.insertMentionHandler,
+                        insertRoomMentionHandler: $compose.insertRoomMentionHandler,
+                        showEmojiPaletteHandler: $compose.showEmojiPaletteHandler,
+                        onSubmit: {
+                            if compose.hasContent {
+                                Task { await onSend() }
+                            }
+                        },
+                        onCancel: compose.editingMessage != nil || compose.replyingTo != nil ? {
+                            withAnimation(.spring(duration: 0.35, bounce: 0.15)) {
+                                if compose.editingMessage != nil {
+                                    compose.cancelEdit()
+                                } else {
+                                    compose.cancelReply()
+                                }
+                            }
+                        } : nil,
+                        onHeightChange: { textViewHeight = $0 },
+                        onMentionNavigateUp: {
+                            compose.mentionSelectedIndex = max(
+                                0, compose.mentionSelectedIndex - 1
+                            )
+                        },
+                        onMentionNavigateDown: {
+                            compose.mentionSelectedIndex += 1
+                        },
+                        onMentionConfirm: {
+                            if compose.roomMentionQuery != nil {
+                                return compose.confirmSelectedRoom(from: client.rooms)
+                            }
+                            return compose.confirmSelectedMention()
+                        },
+                        shouldFocus: $compose.shouldFocusTextField,
+                        appActions: appActions,
+                        onLink: {
+                            linkAddress = ""
+                            isShowingLinkPrompt = true
+                        }
+                    )
+                    .frame(height: textViewHeight)
+                    .overlay(alignment: .topLeading) {
+                        if compose.text.isEmpty {
+                            // Placeholder positioned to match textContainerInset (8, 8)
+                            // plus lineFragmentPadding (4).
+                            Text("Message")
+                                .foregroundStyle(.placeholder)
+                                .padding(.leading, 12)
+                                .padding(.top, 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    ComposeSendButton(
+                        isVisible: compose.hasContent,
+                        isReplying: compose.replyingTo != nil
+                    ) {
+                        Task { await onSend() }
+                    }
                 }
             }
-        }
-        .glassEffect(
-            in: .rect(cornerRadius: !compose.attachments.isEmpty ? 16 : 20)
-        )
-        .overlay(
-            RoundedRectangle(
-                cornerRadius: !compose.attachments.isEmpty ? 18 : 22,
-                style: .continuous
+            .glassEffect(
+                in: .rect(cornerRadius: !compose.attachments.isEmpty ? 16 : 20)
             )
-            .strokeBorder(Color.accentColor, lineWidth: 2)
-            .padding(-4)
-            .opacity(compose.isDropTargeted ? 1 : 0)
-        )
-        .overlay(alignment: .topLeading) {
-            if compose.roomMentionQuery != nil {
-                RoomMentionSuggestionView(compose: compose, rooms: client.rooms) { room in
-                    compose.selectRoom(room)
+            .overlay(
+                RoundedRectangle(
+                    cornerRadius: !compose.attachments.isEmpty ? 18 : 22,
+                    style: .continuous
+                )
+                .strokeBorder(Color.accentColor, lineWidth: 2)
+                .padding(-4)
+                .opacity(compose.isDropTargeted ? 1 : 0)
+            )
+            .overlay(alignment: .topLeading) {
+                if compose.roomMentionQuery != nil {
+                    RoomMentionSuggestionView(compose: compose, rooms: client.rooms) { room in
+                        compose.selectRoom(room)
+                    }
+                    .padding(.horizontal, 4)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { height in
+                        mentionSuggestionsHeight = height
+                    }
+                    .offset(y: -(mentionSuggestionsHeight + 4))
+                } else if compose.mentionQuery != nil {
+                    MentionSuggestionView(compose: compose) { member in
+                        compose.selectMention(member)
+                    }
+                    .padding(.horizontal, 4)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { height in
+                        mentionSuggestionsHeight = height
+                    }
+                    .offset(y: -(mentionSuggestionsHeight + 4))
                 }
-                .padding(.horizontal, 4)
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    mentionSuggestionsHeight = height
-                }
-                .offset(y: -(mentionSuggestionsHeight + 4))
-            } else if compose.mentionQuery != nil {
-                MentionSuggestionView(compose: compose) { member in
-                    compose.selectMention(member)
-                }
-                .padding(.horizontal, 4)
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    mentionSuggestionsHeight = height
-                }
-                .offset(y: -(mentionSuggestionsHeight + 4))
             }
         }
+        .modifier(ComposePrompts(
+            compose: compose, roomId: roomId, pendingMode: $pendingMode,
+            isShowingLinkPrompt: $isShowingLinkPrompt, linkAddress: $linkAddress))
+    }
+}
+
+private struct ComposePrompts: ViewModifier {
+    let compose: ComposeViewModel
+    let roomId: String
+    @Binding var pendingMode: ComposeMode?
+    @Binding var isShowingLinkPrompt: Bool
+    @Binding var linkAddress: String
+
+    private var linkURL: URL? {
+        guard let url = URL(string: linkAddress),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? "")
+        else { return nil }
+        return url
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(
+                "Convert Draft?",
+                isPresented: Binding(
+                    get: { pendingMode != nil },
+                    set: { if !$0 { pendingMode = nil } }
+                )
+            ) {
+                if let pendingMode {
+                    Button("Convert to \(pendingMode.label)") {
+                        compose.chooseMode(pendingMode, for: roomId)
+                        self.pendingMode = nil
+                    }
+                }
+                Button("Cancel", role: .cancel) { pendingMode = nil }
+            } message: {
+                Text("Switching modes converts the current draft. Formatting unsupported by the new mode may be removed.")
+            }
+            .alert("Add Link", isPresented: $isShowingLinkPrompt) {
+                TextField("https://example.com", text: $linkAddress)
+                Button("Add Link") {
+                    compose.formatSelectionHandler?(.link, linkURL)
+                }
+                .disabled(linkURL == nil)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Select the text to link before choosing Add Link.")
+            }
+    }
+}
+
+private struct ComposeModeMenu: View {
+    let mode: ComposeMode
+    let onModeChange: (ComposeMode) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(ComposeMode.allCases) { option in
+                Toggle(option.label, isOn: Binding(
+                    get: { mode == option },
+                    set: { if $0 { onModeChange(option) } }
+                ))
+            }
+        } label: {
+            Image(systemName: "textformat")
+        }
+        .accessibilityLabel("Compose mode: \(mode.label)")
+        .help("Compose mode: \(mode.label)")
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+}
+
+private struct ComposeFormattingBar: View {
+    let activeFormats: Set<ComposeFormat>
+    let onFormat: (ComposeFormat) -> Void
+
+    var body: some View {
+        HStack {
+            ComposeFormatButton("Bold", systemImage: "bold", isActive: activeFormats.contains(.bold)) { onFormat(.bold) }
+            ComposeFormatButton("Italic", systemImage: "italic", isActive: activeFormats.contains(.italic)) { onFormat(.italic) }
+            ComposeFormatButton("Underline", systemImage: "underline", isActive: activeFormats.contains(.underline)) { onFormat(.underline) }
+            ComposeFormatButton("Strikethrough", systemImage: "strikethrough", isActive: activeFormats.contains(.strikethrough)) { onFormat(.strikethrough) }
+            ComposeFormatButton("Link", systemImage: "link", isActive: activeFormats.contains(.link)) { onFormat(.link) }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+    }
+}
+
+private struct ComposeFormatButton: View {
+    let title: LocalizedStringKey
+    let systemImage: String
+    let isActive: Bool
+    let action: () -> Void
+
+    init(_ title: LocalizedStringKey, systemImage: String, isActive: Bool, action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.isActive = isActive
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .frame(width: 16, height: 16)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(isActive ? Color.accentColor : .primary)
     }
 }
 
@@ -444,6 +598,7 @@ private let previewRoomId = RoomId(unchecked: "!preview:matrix.org")
         onStickerSelected: { _, _ in },
         onPollCreated: { _, _, _, _ in }
     )
+    .environment(AppActions())
     .frame(width: 400)
 }
 
@@ -462,6 +617,7 @@ private let previewRoomId = RoomId(unchecked: "!preview:matrix.org")
         onStickerSelected: { _, _ in },
         onPollCreated: { _, _, _, _ in }
     )
+    .environment(AppActions())
     .frame(width: 400)
 }
 
@@ -493,6 +649,7 @@ private let previewRoomId = RoomId(unchecked: "!preview:matrix.org")
         onStickerSelected: { _, _ in },
         onPollCreated: { _, _, _, _ in }
     )
+    .environment(AppActions())
     .frame(width: 500)
 }
 
@@ -515,6 +672,7 @@ private let previewRoomId = RoomId(unchecked: "!preview:matrix.org")
             onPollCreated: { _, _, _, _ in }
         )
         .environment(PreviewFixtures.previewClient())
+        .environment(AppActions())
         .frame(width: 400)
     }
     .frame(height: 350)

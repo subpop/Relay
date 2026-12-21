@@ -33,10 +33,18 @@ final class ComposeDraftStore {
     /// - Parameter roomId: The Matrix room identifier.
     /// - Returns: The cached or newly created ``ComposeViewModel``.
     func draft(for roomId: String) -> ComposeViewModel {
+        let defaultMode = RoomBehaviorStore.shared.overrides(for: roomId).composeMode
+            .flatMap(ComposeMode.init(rawValue:)) ?? .richText
         if let existing = drafts[roomId] {
+            existing.defaultMode = defaultMode
+            if !existing.hasContent && existing.editingMessage == nil {
+                existing.mode = defaultMode
+            }
             return existing
         }
         let viewModel = ComposeViewModel()
+        viewModel.defaultMode = defaultMode
+        viewModel.mode = defaultMode
         drafts[roomId] = viewModel
         return viewModel
     }

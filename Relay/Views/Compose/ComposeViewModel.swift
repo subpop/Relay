@@ -33,6 +33,22 @@ final class ComposeViewModel {
     /// The current draft message text (plain text with user IDs for pills).
     var text = ""
 
+    /// The input syntax of this draft. Room defaults are applied when it is created.
+    var mode: ComposeMode = .richText
+    var defaultMode: ComposeMode = .richText
+
+    /// Formatting shared by every character in the selection, or active for typing at the caret.
+    var activeFormats: Set<ComposeFormat> = []
+
+    /// Editor snapshot for rich-text sends; attachment attributes retain mention links.
+    @ObservationIgnored var richText: NSAttributedString?
+
+    /// Bridge for converting the active editor before a mode change or send.
+    @ObservationIgnored var snapshotRichTextHandler: (() -> NSAttributedString?)?
+
+    /// Applies a formatting action to the editor's selection.
+    @ObservationIgnored var formatSelectionHandler: ((_ format: ComposeFormat, _ url: URL?) -> Void)?
+
     /// The message being replied to, if any.
     var replyingTo: ObservableTimelineEvent?
 
@@ -275,8 +291,10 @@ final class ComposeViewModel {
     func cancelEdit() {
         editingMessage = nil
         text = ""
+        richText = nil
         mentions = []
         roomMentions = []
+        restoreDefaultMode()
     }
 
     // MARK: - Send
@@ -300,13 +318,28 @@ final class ComposeViewModel {
 
         // Filter out stale mentions whose pills were deleted from the text
         // view, and deduplicate user IDs for the m.mentions event field.
-        let mentionedUserIds = Array(
-            Set(mentions.filter { text.contains($0.userId) }.map(\.userId))
-        )
-        let messageText = markdownWithMentions().trimmingCharacters(in: .whitespacesAndNewlines)
+        var content = messageContent()
+        let mentionedUserIds = content.mentions?.userIds?.map(\.value) ?? []
+        let messageText = content.body
+        // `/me` is a command only in formatted modes; plain text is always literal.
+        if mode != .plainText, editingMessage == nil, replyingTo == nil,
+           messageText.hasPrefix("/me "), !messageText.dropFirst(4).allSatisfy(\.isWhitespace) {
+            content.body = String(messageText.dropFirst(4))
+            content.msgtype = .emote
+            if mode == .markdown {
+                content = .markdown(content.body, mentions: content.mentions, msgtype: .emote)
+            } else if mode == .richText {
+                let source = snapshotRichTextHandler?() ?? richText ?? NSAttributedString(string: text)
+                let formatted = NSMutableAttributedString(attributedString: source)
+                if formatted.string.hasPrefix("/me ") {
+                    formatted.deleteCharacters(in: NSRange(location: 0, length: 4))
+                    content.formattedBody = ComposeFormatting.html(from: formatted)
+                }
+            }
+        }
 
         // Keep the draft intact and ask the user how to proceed.
-        if Self.exceedsEventSizeLimit(messageText) {
+        if Self.exceedsEventSizeLimit(content) {
             isShowingOversizedTextAlert = true
             return
         }
@@ -318,15 +351,17 @@ final class ComposeViewModel {
         if let editing = editingMessage {
             let editId = editing.eventId.value
             text = ""
+            richText = nil
             mentions = []
             roomMentions = []
             editingMessage = nil
+            restoreDefaultMode()
             Task {
                 if sendTypingNotifications {
                     await viewModel.setTyping(false)
                 }
                 await viewModel.edit(
-                    messageId: editId, newText: messageText, mentionedUserIds: mentionedUserIds
+                    messageId: editId, content: content, mentionedUserIds: mentionedUserIds
                 )
             }
             return
@@ -337,10 +372,12 @@ final class ComposeViewModel {
             text: messageText, attachmentCount: pendingAttachments.count,
             galleriesEnabled: UserDefaults.standard.bool(forKey: Self.galleriesLabsKey))
         text = ""
+        richText = nil
         mentions = []
         roomMentions = []
         replyingTo = nil
         attachments = []
+        restoreDefaultMode()
         onScrollToBottom?()
         Task {
             let sendState = composeSignposter.beginInterval(
@@ -358,13 +395,15 @@ final class ComposeViewModel {
                         return (attachment.url, attachment.filename,
                             itemCaption.isEmpty ? nil : itemCaption)
                     },
-                    caption: galleryCaption, inReplyTo: replyEventId)
+                    caption: galleryCaption,
+                    formattedCaption: messageText.isEmpty ? nil : content.formattedBody,
+                    inReplyTo: replyEventId, mentionedUserIds: mentionedUserIds)
             } else {
                 if !messageText.isEmpty {
                     let messageState = composeSignposter.beginInterval(
                         "sendTextFromTimeline", id: composeSignposter.makeSignpostID())
                     await viewModel.send(
-                        text: messageText, inReplyTo: replyEventId,
+                        content: content, inReplyTo: replyEventId,
                         mentionedUserIds: mentionedUserIds
                     )
                     composeSignposter.endInterval("sendTextFromTimeline", messageState)
@@ -404,7 +443,10 @@ final class ComposeViewModel {
 
     /// Whether `text`, once converted to a Matrix message, is too large to send.
     static func exceedsEventSizeLimit(_ text: String) -> Bool {
-        let content = MessageContent.markdown(text)
+        exceedsEventSizeLimit(.markdown(text))
+    }
+
+    static func exceedsEventSizeLimit(_ content: MessageContent) -> Bool {
         guard let data = try? JSONEncoder().encode(content) else { return false }
         return data.count > maxEventContentSize
     }
@@ -423,7 +465,7 @@ final class ComposeViewModel {
         errorReporter: ErrorReporter,
         onScrollToBottom: (() -> Void)? = nil
     ) {
-        let messageText = markdownWithMentions().trimmingCharacters(in: .whitespacesAndNewlines)
+        let messageText = messageContent().body
         let folder = FileManager.default.temporaryDirectory.appending(
             path: UUID().uuidString, directoryHint: .isDirectory)
         let fileURL = folder.appending(path: "Message.txt", directoryHint: .notDirectory)
@@ -436,6 +478,7 @@ final class ComposeViewModel {
             return
         }
         text = ""
+        richText = nil
         mentions = []
         attachments.append(StagedAttachment(url: fileURL, filename: "Message.txt", thumbnail: nil))
         send(
@@ -467,8 +510,20 @@ final class ComposeViewModel {
                 guard attachments.contains(where: { $0.id == attachment.id }) else { return }
                 attachments.removeAll { $0.id == attachment.id }
                 let size = Int64(attachment.fileSize).formatted(.byteCount(style: .file))
-                let line = "[\(attachment.filename)](\(link.absoluteString)) (\(size))"
-                text = text.isEmpty ? line : text + "\n" + line
+                if mode == .richText {
+                    let updated = NSMutableAttributedString(attributedString: currentRichText())
+                    if !text.isEmpty { updated.append(NSAttributedString(string: "\n")) }
+                    updated.append(NSAttributedString(
+                        string: attachment.filename, attributes: [.link: link]))
+                    updated.append(NSAttributedString(string: " (\(size))"))
+                    richText = updated
+                    text = ComposeFormatting.draftText(from: updated)
+                } else {
+                    let line = mode == .markdown
+                        ? "[\(attachment.filename)](\(link.absoluteString)) (\(size))"
+                        : "\(attachment.filename) (\(size)): \(link.absoluteString)"
+                    text = text.isEmpty ? line : text + "\n" + line
+                }
                 send(
                     using: viewModel, client: client,
                     sendTypingNotifications: sendTypingNotifications,
@@ -746,10 +801,16 @@ final class ComposeViewModel {
             (identifier: $0.roomId, displayName: $0.displayName)
         }
         for reference in references {
-            let searchStart = searchStarts[reference.identifier] ?? text.startIndex
-            guard let range = text.range(
-                of: reference.identifier, range: searchStart..<text.endIndex
-            ) else { continue }
+            var searchStart = searchStarts[reference.identifier] ?? text.startIndex
+            var found: Range<String.Index>?
+            while let range = text.range(of: reference.identifier, range: searchStart..<text.endIndex) {
+                searchStart = range.upperBound
+                if !text[..<range.lowerBound].hasSuffix("https://matrix.to/#/") {
+                    found = range
+                    break
+                }
+            }
+            guard let range = found else { continue }
             searchStarts[reference.identifier] = range.upperBound
             let destination = "https://matrix.to/#/\(reference.identifier)"
             ranges.append((
@@ -769,6 +830,77 @@ final class ComposeViewModel {
         }
         result += text[cursor..<text.endIndex]
         return result
+    }
+
+    /// Serializes the draft once, before it enters the common send/edit pipeline.
+    func messageContent() -> MessageContent {
+        let attributed = mode == .richText ? currentRichText() : nil
+        var userIds = Set(mentions.filter { text.contains($0.userId) }.map(\.userId))
+        if let attributed {
+            attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attrs, _, _ in
+                if let id = attrs[.mentionTargetID] as? String { userIds.insert(id) }
+                if let url = attrs[.link] as? URL {
+                    for mention in self.mentions where url.absoluteString.contains(mention.userId) {
+                        userIds.insert(mention.userId)
+                    }
+                }
+            }
+        }
+        let mentions = userIds.isEmpty ? nil : Mentions(userIds: userIds.map(UserId.init(unchecked:)))
+        switch mode {
+        case .plainText:
+            return .text(text, mentions: mentions)
+        case .markdown:
+            return .markdown(markdownWithMentions().trimmingCharacters(in: .whitespacesAndNewlines), mentions: mentions)
+        case .richText:
+            let attributed = attributed ?? NSAttributedString(string: text)
+            return .html(
+                ComposeFormatting.plainText(from: attributed).trimmingCharacters(in: .whitespacesAndNewlines),
+                formattedBody: ComposeFormatting.html(from: attributed),
+                mentions: mentions)
+        }
+    }
+
+    /// Converts a nonempty draft deliberately; the mode selector confirms this first.
+    func switchMode(to newMode: ComposeMode) {
+        guard newMode != mode else { return }
+        if mode == .richText {
+            let attributed = currentRichText()
+            text = newMode == .markdown
+                ? ComposeFormatting.markdown(from: attributed)
+                : ComposeFormatting.plainText(from: attributed)
+        } else if mode == .markdown && newMode != .markdown {
+            let rendered = NSAttributedString(matrixMarkdown: text)
+            text = rendered.string
+            richText = newMode == .richText ? rendered : nil
+        }
+        if newMode != .richText { richText = nil }
+        mode = newMode
+        shouldFocusTextField = true
+    }
+
+    /// A mode chosen in the composer becomes the room's default for future drafts.
+    func chooseMode(_ newMode: ComposeMode, for roomId: String) {
+        switchMode(to: newMode)
+        defaultMode = newMode
+        var overrides = RoomBehaviorStore.shared.overrides(for: roomId)
+        overrides.composeMode = newMode.rawValue
+        RoomBehaviorStore.shared.setOverrides(overrides, for: roomId)
+    }
+
+    private func currentRichText() -> NSAttributedString {
+        if let snapshot = snapshotRichTextHandler?(),
+           ComposeFormatting.draftText(from: snapshot) == text {
+            return snapshot
+        }
+        if let richText, ComposeFormatting.draftText(from: richText) == text {
+            return richText
+        }
+        return NSAttributedString(string: text)
+    }
+
+    func restoreDefaultMode() {
+        mode = defaultMode
     }
 
     /// Returns the SF Symbol name for a file's UTType.

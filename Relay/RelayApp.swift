@@ -56,6 +56,7 @@ struct RelayApp: App {
         .commands {
             FileMenuCommands(appActions: appActions, client: client)
             EditLastMessageCommand(appActions: appActions)
+            ComposeFormattingCommands(appActions: appActions)
             SearchCommand(appActions: appActions)
             QuickSwitchCommand(appActions: appActions)
             MarkAllRoomsAsReadCommand(client: client)
@@ -363,6 +364,12 @@ final class AppActions {
     /// it on disappear, so the command graph never republishes per render
     /// (which tore down the open Window menu on Tahoe).
     var editLastMessageTarget: EditLastMessageTarget?
+    var composeFormattingTarget: ComposeFormattingTarget?
+}
+
+struct ComposeFormattingTarget {
+    let owner: AnyObject
+    let perform: (ComposeFormat) -> Void
 }
 
 /// The focused timeline's edit-last-message action, published through
@@ -431,6 +438,31 @@ struct FileMenuCommands: Commands {
         guard let selectedRoomId else { return false }
         return client.rooms.contains {
             $0.roomId.value == selectedRoomId && $0.membership == .join
+        }
+    }
+}
+
+// MARK: - Compose Formatting Commands
+
+struct ComposeFormattingCommands: Commands {
+    let appActions: AppActions
+
+    var body: some Commands {
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Button("Bold") { appActions.composeFormattingTarget?.perform(.bold) }
+                .keyboardShortcut("b", modifiers: .command)
+                .disabled(appActions.composeFormattingTarget == nil)
+            Button("Italic") { appActions.composeFormattingTarget?.perform(.italic) }
+                .keyboardShortcut("i", modifiers: .command)
+                .disabled(appActions.composeFormattingTarget == nil)
+            Button("Underline") { appActions.composeFormattingTarget?.perform(.underline) }
+                .keyboardShortcut("u", modifiers: .command)
+                .disabled(appActions.composeFormattingTarget == nil)
+            Button("Strikethrough") { appActions.composeFormattingTarget?.perform(.strikethrough) }
+                .disabled(appActions.composeFormattingTarget == nil)
+            Button("Link…") { appActions.composeFormattingTarget?.perform(.link) }
+                .disabled(appActions.composeFormattingTarget == nil)
         }
     }
 }

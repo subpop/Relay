@@ -39,6 +39,13 @@ struct ComposeOversizeTests {
         #expect(ComposeViewModel.exceedsEventSizeLimit(text))
     }
 
+    @Test func plainTextCountsOnlyItsLiteralBody() {
+        let compose = ComposeViewModel()
+        compose.mode = .plainText
+        compose.text = String(repeating: "**a** ", count: 4_000)
+        #expect(!ComposeViewModel.exceedsEventSizeLimit(compose.messageContent()))
+    }
+
     private func attachment(size: Int) throws -> StagedAttachment {
         let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).bin")
         try Data(count: size).write(to: url)

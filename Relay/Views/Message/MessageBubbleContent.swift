@@ -433,10 +433,10 @@ struct MessageBubbleContent: View {
         }
     }
 
-    // MARK: - Body Parsing (HTML -> Markdown fallback)
+    // MARK: - Body Parsing
 
     /// The parsed message body as blocks. Prefers `formatted_body` (HTML) when
-    /// available, falling back to Markdown parsing of `body`.
+    /// available. Without HTML, Matrix's `body` is literal plain text.
     private var parsedBlocks: [MessageBlock] {
         if let html = message.formattedBody {
             let cached = Self.htmlCache.value(forKey: Self.scaledCacheKey(html)) {
@@ -445,7 +445,18 @@ struct MessageBubbleContent: View {
             if !cached.isEmpty { return cached }
         }
         return Self.markdownCache.value(forKey: Self.scaledCacheKey(message.body)) {
-            MessageBlock.blocks(matrixMarkdown: message.body)
+            let literal = NSMutableAttributedString(string: message.body)
+            MatrixIdentifierLinker.linkify(literal)
+            if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+                let range = NSRange(location: 0, length: literal.length)
+                for match in detector.matches(in: literal.string, range: range) {
+                    if let url = match.url,
+                       !MatrixIdentifierLinker.hasLink(in: literal, range: match.range) {
+                        literal.addAttribute(.link, value: url, range: match.range)
+                    }
+                }
+            }
+            return [.richText(literal)]
         }
     }
 
@@ -469,7 +480,7 @@ struct MessageBubbleContent: View {
             }
             if let result = cached { return result }
         }
-        // Markdown fallback with italic name prefix.
+        // Plain-text fallback with italic name prefix.
         let nameFont = MessageTextScale.baseFont
         let italicDesc = nameFont.fontDescriptor.withSymbolicTraits(.italic)
         let italicFont = NSFont(descriptor: italicDesc, size: nameFont.pointSize) ?? nameFont
@@ -477,7 +488,7 @@ struct MessageBubbleContent: View {
             string: "\(message.displayName) ",
             attributes: [.font: italicFont]
         )
-        result.append(NSAttributedString(matrixMarkdown: message.body))
+        result.append(NSAttributedString(string: message.body))
         return result
     }
 }

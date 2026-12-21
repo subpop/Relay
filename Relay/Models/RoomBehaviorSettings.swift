@@ -19,6 +19,9 @@ import SwiftUI
 /// Each field is optional. When `nil`, the corresponding global setting from
 /// `@AppStorage` is used. When set, the per-room value takes precedence.
 struct RoomBehaviorOverrides: Codable, Equatable {
+    /// Default composer mode for this room. `nil` uses Rich Text.
+    var composeMode: String?
+
     /// Override for GIF animation behavior. `nil` uses the global default.
     var animateGIFs: String?
 
@@ -36,7 +39,8 @@ struct RoomBehaviorOverrides: Codable, Equatable {
 
     /// Whether all overrides are nil (i.e. the room uses all global defaults).
     var isEmpty: Bool {
-        animateGIFs == nil
+        composeMode == nil
+            && animateGIFs == nil
             && showMediaPreviews == nil
             && showURLPreviews == nil
             && showMembershipEvents == nil

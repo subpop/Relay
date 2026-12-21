@@ -31,19 +31,28 @@ struct ComposeEmojiPaletteTests {
     /// Hosts the real compose field in a window and returns it with its
     /// coordinator, whose "open the picker" action is replaced by `present`.
     private func field(
-        for compose: ComposeViewModel, in window: NSWindow?, present: @escaping () -> Void
+        for compose: ComposeViewModel, in window: NSWindow?,
+        appActions: AppActions? = nil, onLink: (() -> Void)? = nil,
+        present: @escaping () -> Void
     ) throws -> (view: ComposeInputTextView, coordinator: ComposeTextView.Coordinator) {
         let bindable = Bindable(compose)
         let host = NSHostingView(
             rootView: ComposeTextView(
                 text: bindable.text,
+                richText: bindable.richText,
+                activeFormats: bindable.activeFormats,
+                mode: compose.mode,
+                snapshotRichTextHandler: bindable.snapshotRichTextHandler,
+                formatSelectionHandler: bindable.formatSelectionHandler,
                 mentionQuery: bindable.mentionQuery,
                 roomMentionQuery: bindable.roomMentionQuery,
                 insertMentionHandler: bindable.insertMentionHandler,
                 insertRoomMentionHandler: bindable.insertRoomMentionHandler,
                 showEmojiPaletteHandler: bindable.showEmojiPaletteHandler,
                 onSubmit: {},
-                shouldFocus: bindable.shouldFocusTextField))
+                shouldFocus: bindable.shouldFocusTextField,
+                appActions: appActions,
+                onLink: onLink))
         host.frame = NSRect(x: 0, y: 0, width: 300, height: 60)
         window?.contentView = host
         host.layoutSubtreeIfNeeded()
@@ -59,6 +68,44 @@ struct ComposeEmojiPaletteTests {
             styleMask: [.titled], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         return window
+    }
+
+    @Test func formattingCommandUsesFocusedEditorAndTogglesWholeSelection() throws {
+        let window = makeWindow()
+        window.isKey = true
+        let compose = ComposeViewModel()
+        let actions = AppActions()
+        var linkRequests = 0
+        let field = try field(for: compose, in: window, appActions: actions,
+                              onLink: { linkRequests += 1 }) {}
+        let storage = try #require(field.view.textStorage)
+        storage.setAttributedString(NSAttributedString(string: "ab", attributes: [
+            .font: MessageTextScale.baseFont,
+        ]))
+        let boldFont = NSFont(
+            descriptor: MessageTextScale.baseFont.fontDescriptor.withSymbolicTraits(.bold),
+            size: MessageTextScale.baseFont.pointSize) ?? MessageTextScale.baseFont
+        storage.addAttribute(.font, value: boldFont, range: NSRange(location: 0, length: 1))
+        field.view.setSelectedRange(NSRange(location: 0, length: 2))
+        field.coordinator.refreshFormattingState()
+        #expect(actions.composeFormattingTarget != nil)
+        #expect(!compose.activeFormats.contains(.bold))
+
+        actions.composeFormattingTarget?.perform(.bold)
+        #expect(compose.activeFormats.contains(.bold))
+        #expect((storage.attribute(.font, at: 1, effectiveRange: nil) as? NSFont)?
+            .fontDescriptor.symbolicTraits.contains(.bold) == true)
+
+        actions.composeFormattingTarget?.perform(.bold)
+        #expect(!compose.activeFormats.contains(.bold))
+        #expect(ComposeFormatting.html(from: storage) == "ab")
+
+        actions.composeFormattingTarget?.perform(.link)
+        #expect(linkRequests == 1)
+
+        window.makeFirstResponder(nil)
+        field.coordinator.refreshFormattingState()
+        #expect(actions.composeFormattingTarget == nil)
     }
 
     @Test func aKeyWindowFocusesTheFieldAndOpensThePicker() throws {
@@ -127,6 +174,15 @@ struct ComposeEmojiPaletteTests {
 
     @Test func doesNothingBeforeTheFieldExists() {
         ComposeViewModel().showEmojiPalette()
+    }
+
+    @Test func plainTextDisablesSmartSubstitutions() throws {
+        let compose = ComposeViewModel()
+        compose.mode = .plainText
+        let field = try field(for: compose, in: makeWindow()) {}
+        #expect(!field.view.isAutomaticDashSubstitutionEnabled)
+        #expect(!field.view.isAutomaticQuoteSubstitutionEnabled)
+        #expect(!field.view.isAutomaticTextReplacementEnabled)
     }
 }
 

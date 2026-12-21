@@ -29,6 +29,11 @@ import SwiftUI
 /// edit. The parent view should use `.frame(height:)` to size this view.
 struct ComposeTextView: NSViewRepresentable {
     @Binding var text: String
+    @Binding var richText: NSAttributedString?
+    @Binding var activeFormats: Set<ComposeFormat>
+    var mode: ComposeMode
+    @Binding var snapshotRichTextHandler: (() -> NSAttributedString?)?
+    @Binding var formatSelectionHandler: ((_ format: ComposeFormat, _ url: URL?) -> Void)?
     @Binding var mentionQuery: String?
     @Binding var roomMentionQuery: String?
     /// Set by the representable on creation; the owner can call this closure
@@ -46,6 +51,8 @@ struct ComposeTextView: NSViewRepresentable {
     var onMentionNavigateDown: (() -> Void)?
     var onMentionConfirm: (() -> Bool)?
     @Binding var shouldFocus: Bool
+    var appActions: AppActions? = nil
+    var onLink: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -75,6 +82,8 @@ struct ComposeTextView: NSViewRepresentable {
         ]
         textView.delegate = context.coordinator
         textView.keyDelegate = context.coordinator
+        context.coordinator.lastMode = mode
+        context.coordinator.configureSubstitutions(on: textView)
 
         let scrollView = ComposeScrollView()
         scrollView.documentView = textView
@@ -99,6 +108,12 @@ struct ComposeTextView: NSViewRepresentable {
         }
         self.showEmojiPaletteHandler = { [weak coordinator] in
             coordinator?.showEmojiPalette()
+        }
+        self.snapshotRichTextHandler = { [weak coordinator] in
+            coordinator?.textView?.textStorage.map(NSAttributedString.init(attributedString:))
+        }
+        self.formatSelectionHandler = { [weak coordinator] format, url in
+            coordinator?.apply(format, url: url)
         }
         // cachedHeight's stored-property default is seeded at the unscaled
         // system font size; recompute it now that `font` is set to the
@@ -147,8 +162,20 @@ struct ComposeTextView: NSViewRepresentable {
         self.showEmojiPaletteHandler = { [weak coordinator] in
             coordinator?.showEmojiPalette()
         }
+        self.snapshotRichTextHandler = { [weak coordinator] in
+            coordinator?.textView?.textStorage.map(NSAttributedString.init(attributedString:))
+        }
+        self.formatSelectionHandler = { [weak coordinator] format, url in
+            coordinator?.apply(format, url: url)
+        }
 
         guard let textView = scrollView.linkedTextView else { return }
+        if context.coordinator.lastMode != mode {
+            context.coordinator.configureSubstitutions(on: textView)
+            Task { @MainActor [weak coordinator] in
+                coordinator?.refreshFormattingState()
+            }
+        }
 
         if shouldFocus {
             textView.window?.makeFirstResponder(textView)
@@ -158,22 +185,29 @@ struct ComposeTextView: NSViewRepresentable {
             }
         }
 
-        guard !context.coordinator.didPushTextChange else {
-            context.coordinator.didPushTextChange = false
-            return
-        }
-
-        // Only update if the plain text actually differs (e.g. cleared after send).
+        // A user edit already changed NSTextStorage. A programmatic reset or
+        // mode conversion still needs to reach it, even in the same update.
         let currentPlain = context.coordinator.plainText(from: textView.textStorage!)
-        if currentPlain != text {
+        let modeChanged = context.coordinator.lastMode != mode
+        context.coordinator.lastMode = mode
+        if context.coordinator.didPushTextChange {
+            context.coordinator.didPushTextChange = false
+            if currentPlain == text && !modeChanged { return }
+        }
+        if currentPlain != text || modeChanged {
             let font = Coordinator.composeFontForText(text)
             let storage = textView.textStorage!
             storage.beginEditing()
-            storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: text)
-            storage.setAttributes([
-                .font: font,
-                .foregroundColor: NSColor.textColor,
-            ], range: NSRange(location: 0, length: storage.length))
+            if mode == .richText, let richText,
+               modeChanged || richText.string == text {
+                storage.setAttributedString(richText)
+            } else {
+                storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: text)
+                storage.setAttributes([
+                    .font: font,
+                    .foregroundColor: NSColor.textColor,
+                ], range: NSRange(location: 0, length: storage.length))
+            }
             storage.endEditing()
             textView.typingAttributes = [
                 .font: font,
@@ -190,11 +224,115 @@ struct ComposeTextView: NSViewRepresentable {
         }
     }
 
+    static func dismantleNSView(_ scrollView: ComposeScrollView, coordinator: Coordinator) {
+        if coordinator.parent.appActions?.composeFormattingTarget?.owner === coordinator {
+            coordinator.parent.appActions?.composeFormattingTarget = nil
+        }
+    }
+
     // MARK: - Coordinator
 
     final class Coordinator: NSObject, NSTextViewDelegate, ComposeInputKeyDelegate {
         var parent: ComposeTextView
         weak var textView: ComposeInputTextView?
+        var lastMode: ComposeMode?
+        private var substitutionDefaults: (dashes: Bool, quotes: Bool, text: Bool, spelling: Bool, links: Bool)?
+
+        func configureSubstitutions(on textView: ComposeInputTextView) {
+            if substitutionDefaults == nil {
+                substitutionDefaults = (
+                    textView.isAutomaticDashSubstitutionEnabled,
+                    textView.isAutomaticQuoteSubstitutionEnabled,
+                    textView.isAutomaticTextReplacementEnabled,
+                    textView.isAutomaticSpellingCorrectionEnabled,
+                    textView.isAutomaticLinkDetectionEnabled)
+            }
+            guard let defaults = substitutionDefaults else { return }
+            let literal = parent.mode != .richText
+            textView.isAutomaticDashSubstitutionEnabled = !literal && defaults.dashes
+            textView.isAutomaticQuoteSubstitutionEnabled = !literal && defaults.quotes
+            textView.isAutomaticTextReplacementEnabled = !literal && defaults.text
+            textView.isAutomaticSpellingCorrectionEnabled = !literal && defaults.spelling
+            textView.isAutomaticLinkDetectionEnabled = !literal && defaults.links
+        }
+
+        func apply(_ format: ComposeFormat, url: URL?) {
+            guard parent.mode == .richText, let textView, let storage = textView.textStorage else { return }
+            let range = textView.selectedRange()
+            let active = ComposeFormatting.activeFormats(
+                in: storage, selection: range, typingAttributes: textView.typingAttributes
+            ).contains(format)
+            textView.window?.makeFirstResponder(textView)
+            textView.setSelectedRange(range)
+            if format == .link {
+                guard range.length > 0, let url else { return }
+                storage.addAttribute(.link, value: url, range: range)
+            } else if range.length == 0 {
+                var attrs = textView.typingAttributes
+                set(format, enabled: !active, in: &attrs)
+                textView.typingAttributes = attrs
+            } else {
+                var segments: [([NSAttributedString.Key: Any], NSRange)] = []
+                storage.enumerateAttributes(in: range) { attrs, subrange, _ in
+                    segments.append((attrs, subrange))
+                }
+                for (attrs, subrange) in segments {
+                    var updated = attrs
+                    set(format, enabled: !active, in: &updated)
+                    storage.addAttributes(updated, range: subrange)
+                }
+            }
+            textDidChange(Notification(name: NSText.didChangeNotification, object: textView))
+        }
+
+        private func set(_ format: ComposeFormat, enabled: Bool, in attrs: inout [NSAttributedString.Key: Any]) {
+            switch format {
+            case .bold, .italic:
+                let font = attrs[.font] as? NSFont ?? MessageTextScale.baseFont
+                var traits = font.fontDescriptor.symbolicTraits
+                let trait: NSFontDescriptor.SymbolicTraits = format == .bold ? .bold : .italic
+                if enabled { traits.insert(trait) } else { traits.remove(trait) }
+                let descriptor = font.fontDescriptor.withSymbolicTraits(traits)
+                attrs[.font] = NSFont(descriptor: descriptor, size: font.pointSize) ?? font
+            case .underline, .strikethrough:
+                let key: NSAttributedString.Key = format == .underline ? .underlineStyle : .strikethroughStyle
+                attrs[key] = enabled ? NSUnderlineStyle.single.rawValue : 0
+            case .link:
+                break
+            }
+        }
+
+        func refreshFormattingState() {
+            guard let textView, let storage = textView.textStorage else { return }
+            let formats = parent.mode == .richText
+                ? ComposeFormatting.activeFormats(
+                    in: storage, selection: textView.selectedRange(),
+                    typingAttributes: textView.typingAttributes
+                ) : []
+            if parent.activeFormats != formats { parent.activeFormats = formats }
+            let actions = parent.appActions
+            if parent.mode == .richText, textView.window?.firstResponder === textView {
+                if actions?.composeFormattingTarget?.owner !== self {
+                    actions?.composeFormattingTarget = .init(owner: self) { [weak self] format in
+                        if format == .link {
+                            self?.parent.onLink?()
+                        } else {
+                            self?.apply(format, url: nil)
+                        }
+                    }
+                }
+            } else if actions?.composeFormattingTarget?.owner === self {
+                actions?.composeFormattingTarget = nil
+            }
+        }
+
+        func composeTextViewDidChangeFocus(_ textView: ComposeInputTextView) {
+            Task { @MainActor [weak self] in self?.refreshFormattingState() }
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            refreshFormattingState()
+        }
 
         /// Set to `true` when the coordinator pushes a text change to prevent
         /// `updateNSView` from re-setting the text storage (avoiding crashes).
@@ -226,12 +364,18 @@ struct ComposeTextView: NSViewRepresentable {
         @objc private func textScaleDidChange() {
             guard let textView else { return }
             let font = Coordinator.composeFontForText(parent.text)
-            // `NSText.font` re-fonts all existing characters and sets the default
-            // for typing and the placeholder, so it covers the empty field too.
-            textView.font = font
-            textView.typingAttributes[.font] = font
+            // Preserve rich-text traits while scaling the composer font.
+            if parent.mode == .richText, let storage = textView.textStorage {
+                applyFont(font, to: storage)
+            } else {
+                textView.font = font
+                textView.typingAttributes[.font] = font
+            }
             if let storage = textView.textStorage {
                 rescalePillAttachments(in: storage)
+                if parent.mode == .richText {
+                    parent.richText = NSAttributedString(attributedString: storage)
+                }
             }
             textView.recalculateHeight()
             parent.onHeightChange?(textView.cachedHeight)
@@ -288,17 +432,22 @@ struct ComposeTextView: NSViewRepresentable {
             let storage = textView.textStorage!
 
             // Sync plain text to the binding.
-            didPushTextChange = true
             let newText = plainText(from: storage)
+            didPushTextChange = newText != parent.text
             parent.text = newText
 
             // Switch to a larger font when the draft is emoji-only.
             let font = Self.composeFontForText(newText)
-            textView.typingAttributes = [
-                .font: font,
-                .foregroundColor: NSColor.textColor,
-            ]
+            if parent.mode != .richText {
+                textView.typingAttributes = [
+                    .font: font,
+                    .foregroundColor: NSColor.textColor,
+                ]
+            }
             applyFont(font, to: storage)
+            parent.richText = parent.mode == .richText
+                ? NSAttributedString(attributedString: storage) : nil
+            refreshFormattingState()
 
             // Detect mention query based on cursor position.
             let cursorPosition = textView.selectedRange().location
@@ -325,7 +474,9 @@ struct ComposeTextView: NSViewRepresentable {
             storage.enumerateAttributes(in: fullRange) { attrs, range, _ in
                 // Don't change the font on pill attachments.
                 if attrs[.attachment] is PillTextAttachment { return }
-                storage.addAttribute(.font, value: font, range: range)
+                let traits = (attrs[.font] as? NSFont)?.fontDescriptor.symbolicTraits ?? []
+                let descriptor = font.fontDescriptor.withSymbolicTraits(traits)
+                storage.addAttribute(.font, value: NSFont(descriptor: descriptor, size: font.pointSize) ?? font, range: range)
             }
             storage.endEditing()
         }
@@ -638,6 +789,7 @@ struct ComposeTextView: NSViewRepresentable {
 protocol ComposeInputKeyDelegate: AnyObject {
     func composeTextView(_ textView: ComposeInputTextView, shouldHandleKeyDown event: NSEvent) -> Bool
     func composeTextViewShouldConfirmOnTab(_ textView: ComposeInputTextView) -> Bool
+    func composeTextViewDidChangeFocus(_ textView: ComposeInputTextView)
 }
 
 // MARK: - ComposeScrollView
@@ -663,6 +815,18 @@ final class ComposeInputTextView: NSTextView {
     /// Initialized to a sensible single-line height (lineHeight + insets).
     private(set) var cachedHeight: CGFloat = MessageTextScale.baseFontSize * 1.2 + 16
     private var isRecalculatingHeight = false
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { keyDelegate?.composeTextViewDidChangeFocus(self) }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { keyDelegate?.composeTextViewDidChangeFocus(self) }
+        return accepted
+    }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: NSView.noIntrinsicMetric, height: cachedHeight)

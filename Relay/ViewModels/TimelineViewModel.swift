@@ -1352,19 +1352,16 @@ final class TimelineViewModel {
     /// Send a text message, optionally as a reply with mentions. Returns
     /// once the local echo is on screen; transport continues in the
     /// background and marks the echo failed on error.
-    func send(text: String, inReplyTo eventId: String?, mentionedUserIds: [String]) async {
+    func send(content: MessageContent, inReplyTo eventId: String?, mentionedUserIds: [String]) async {
         let mentions = mentionsParam(mentionedUserIds)
         let relatesTo = eventId.map { RelatesTo.reply(to: EventId(unchecked: $0)) }
-        // `/me <action>` is sent as an `m.emote` with the command stripped.
-        let emotePrefix = "/me "
-        let isEmote = relatesTo == nil && text.hasPrefix(emotePrefix)
-            && !text.dropFirst(emotePrefix.count).allSatisfy(\.isWhitespace)
-        let body = isEmote ? String(text.dropFirst(emotePrefix.count)) : text
+        var content = content
+        content.relatesTo = relatesTo
+        content.mentions = mentions
         let (echoStaged, continuation) = AsyncStream<Void>.makeStream()
         Task { @MainActor [client, roomID] in
             await client.messageSender?.sendText(
-                roomID, body, relatesTo: relatesTo, mentions: mentions,
-                msgtype: isEmote ? .emote : .text,
+                roomID, content: content,
                 onEchoStaged: { continuation.yield() })
             continuation.finish()
         }
@@ -1523,7 +1520,8 @@ final class TimelineViewModel {
     /// the staged file, its display filename, and its optional caption.
     func sendGallery(
         files: [(url: URL, filename: String, caption: String?)],
-        caption: String, inReplyTo: String?
+        caption: String, formattedCaption: String?, inReplyTo: String?,
+        mentionedUserIds: [String]
     ) async {
         var uploads: [MessageSender.GalleryUpload] = []
         for file in files {
@@ -1536,6 +1534,8 @@ final class TimelineViewModel {
         await trackingUpload { onEchoStaged, onProgress in
             await client.messageSender?.sendGallery(
                 roomID, items: uploads, caption: caption,
+                formattedCaption: formattedCaption,
+                mentions: mentionsParam(mentionedUserIds),
                 inReplyTo: inReplyTo.map(EventId.init(unchecked:)),
                 onEchoStaged: onEchoStaged,
                 onProgress: onProgress,
@@ -1588,12 +1588,13 @@ final class TimelineViewModel {
     }
 
     /// Edit own message text.
-    func edit(messageId: String, newText: String, mentionedUserIds: [String]) async {
+    func edit(messageId: String, content: MessageContent, mentionedUserIds: [String]) async {
         do {
+            var content = content
+            content.mentions = mentionsParam(mentionedUserIds)
             try await client.messageSender?.edit(
                 roomID,
-                eventId: EventId(unchecked: messageId), newBody: newText,
-                mentions: mentionsParam(mentionedUserIds),
+                eventId: EventId(unchecked: messageId), content: content,
                 onEchoStaged: echoStagedRefresh())
         } catch {
             errorReporter.report(.editFailed(error.localizedDescription))

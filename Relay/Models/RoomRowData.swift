@@ -118,7 +118,7 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
     /// Prefers the HTML `formatted_body`, parsed to plain text, since some
     /// clients leave markup unstripped in the plain-text `body` fallback.
     private static func previewText(body: String, formattedBody: String?) -> String {
-        guard let formattedBody else { return body.strippingInlineMarkdown }
+        guard let formattedBody else { return body }
         let key = PreviewKey(body: body, formattedBody: formattedBody)
         return formattedPreviewCache.value(forKey: key) {
             guard let parsed = NSAttributedString(matrixHTML: formattedBody)?.plainTextReplacingEmoticons else {

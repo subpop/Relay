@@ -128,9 +128,17 @@ struct InspectorBehaviorTab: View {
 
     // MARK: - Reset
 
+    private var hasVisibleOverrides: Bool {
+        overrides.animateGIFs != nil
+            || overrides.showMediaPreviews != nil
+            || overrides.showURLPreviews != nil
+            || overrides.showMembershipEvents != nil
+            || overrides.showStateEvents != nil
+    }
+
     private var resetSection: some View {
         Group {
-            if !overrides.isEmpty {
+            if hasVisibleOverrides {
                 Button("Restore All Defaults", systemImage: "arrow.uturn.backward") {
                     overrides = RoomBehaviorOverrides()
                     persist()
@@ -144,7 +152,9 @@ struct InspectorBehaviorTab: View {
     // MARK: - Persistence
 
     private func persist() {
-        store.setOverrides(overrides, for: roomId)
+        var updated = overrides
+        updated.composeMode = store.overrides(for: roomId).composeMode
+        store.setOverrides(updated, for: roomId)
     }
 }
 

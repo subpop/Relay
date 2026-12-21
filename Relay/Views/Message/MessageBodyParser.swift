@@ -46,8 +46,7 @@ extension ReplyPreviewBubble {
     /// LRU cache for parsed reply preview text. Shared across all `ReplyPreviewBubble` instances.
     static let replyTextCache = ParseCache<String, String>(capacity: 128)
 
-    /// Extracts clean display text from a reply's body, resolving HTML or Markdown
-    /// formatting so that mention links and other markup are rendered as plain text.
+    /// Extracts clean display text from a reply's body, resolving HTML when present.
     static func replyPreviewText(_ reply: ResolvedReply) -> String {
         // Prefer HTML path: parse the formatted body and extract the plain-text string.
         if let html = reply.formattedBody {
@@ -59,15 +58,6 @@ extension ReplyPreviewBubble {
                 return parsed.replacing("\u{FFFC}", with: "")
             }
         }
-        // Markdown fallback: parse inline markdown and extract the plain-text characters.
-        return replyTextCache.value(forKey: reply.body) {
-            if let md = try? AttributedString(
-                markdown: reply.body,
-                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-            ) {
-                return String(md.characters)
-            }
-            return reply.body
-        }
+        return reply.body
     }
 }

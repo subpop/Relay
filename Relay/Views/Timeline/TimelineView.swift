@@ -792,14 +792,12 @@ struct TimelineView: View {
             return
         }
         let eventId = message.eventId.value
-        editLastMessageBox.perform = { [weak viewModel, compose] in
+        editLastMessageBox.perform = { [weak viewModel] in
             guard let message = viewModel?.events.first(where: { $0.eventId.value == eventId }) else { return }
             // Mirrors handleContextAction(.edit(message)); kept inline so the
             // fire-time closure only captures the compose object and the
             // view model instead of the whole view value.
-            compose.replyingTo = nil
-            compose.editingMessage = message
-            compose.text = message.body
+            beginEditing(message)
         }
         if appActions.editLastMessageTarget?.owner !== editLastMessageBox {
             appActions.editLastMessageTarget = .init(owner: editLastMessageBox) { [editLastMessageBox] in
@@ -839,9 +837,7 @@ struct TimelineView: View {
                 }
             }
         case .edit(let message):
-            compose.replyingTo = nil
-            compose.editingMessage = message
-            compose.text = message.body
+            beginEditing(message)
         case .saveMedia(let message):
             if case .gallery(_, let items) = message.kind {
                 Task { await saveGalleryItems(items) }
@@ -870,6 +866,27 @@ struct TimelineView: View {
                     ?? "Event not found in the local store.")
         #endif
         }
+    }
+
+    private func beginEditing(_ message: ObservableTimelineEvent) {
+        compose.replyingTo = nil
+        compose.editingMessage = message
+        if let html = message.formattedBody,
+           html == MatrixHTMLGenerator.html(fromMarkdown: message.body) {
+            compose.mode = .markdown
+            compose.richText = nil
+            compose.text = message.body
+        } else if let html = message.formattedBody,
+           let rich = NSAttributedString(matrixHTML: html) {
+            compose.mode = .richText
+            compose.richText = rich
+            compose.text = rich.string
+        } else {
+            compose.mode = .plainText
+            compose.richText = nil
+            compose.text = message.body
+        }
+        compose.shouldFocusTextField = true
     }
 
     private func saveGalleryItems(_ items: [GalleryItem]) async {
