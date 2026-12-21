@@ -302,7 +302,9 @@ private struct ComposeBarActions: View {
         .accessibilityLabel("Attachments")
         .glassEffect(in: .circle)
         .popover(isPresented: $compose.isShowingAttachmentMenu, arrowEdge: .top) {
-            AttachmentMenuView(compose: compose)
+            AttachmentMenuView(compose: compose) {
+                compose.showEmojiPalette()
+            }
         }
         .popover(isPresented: $compose.isShowingGIFPicker, arrowEdge: .top) {
             GIFPickerView { gif in
@@ -325,6 +327,9 @@ private struct ComposeBarActions: View {
 /// explicit icon alongside its label.
 private struct AttachmentMenuView: View {
     @Bindable var compose: ComposeViewModel
+    var onShowEmojiPalette: () -> Void
+
+    @State private var shouldShowEmojiPalette = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -345,8 +350,8 @@ private struct AttachmentMenuView: View {
                 compose.isShowingStickerPicker = true
             }
             AttachmentMenuRow(title: "Emoji", systemImage: "face.smiling") {
+                shouldShowEmojiPalette = true
                 compose.isShowingAttachmentMenu = false
-                compose.showEmojiPalette()
             }
             AttachmentMenuRow(title: "Poll", systemImage: "chart.bar") {
                 compose.isShowingAttachmentMenu = false
@@ -355,6 +360,12 @@ private struct AttachmentMenuView: View {
         }
         .padding(6)
         .frame(minWidth: 180)
+        .onDisappear {
+            // Let the popover release focus before opening Character Viewer.
+            if shouldShowEmojiPalette {
+                onShowEmojiPalette()
+            }
+        }
     }
 }
 
