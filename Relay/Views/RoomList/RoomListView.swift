@@ -21,6 +21,7 @@ import SwiftUI
 /// Pending invite rows appear at the top of the list, above joined rooms.
 struct RoomListView: View {
     @Environment(RelayClient.self) private var client
+    @Environment(AppActions.self) private var appActions
     @Environment(\.errorReporter) private var errorReporter
     @Binding var selectedRoomId: String?
     @Binding var selectedSpaceId: String?
@@ -131,6 +132,18 @@ struct RoomListView: View {
         .animation(.default, value: muted.map(\.id))
         .animation(.default, value: invites.map(\.id))
         .focusSection()
+        .onChange(of: appActions.leaveRoomRequest) { _, roomId in
+            guard let roomId else { return }
+            appActions.leaveRoomRequest = nil
+            guard let room = client.rooms.first(where: {
+                $0.roomId.value == roomId && $0.membership == .join
+            }) else { return }
+            confirmLeave(RoomRowData.from(
+                room: room,
+                isMuted: client.isMuted(roomId: roomId),
+                client: client
+            ))
+        }
         .toolbar {
             if showsToolbarActions {
                 RoomListToolbarActions(placement: .automatic)

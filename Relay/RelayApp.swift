@@ -54,7 +54,7 @@ struct RelayApp: App {
         }
         .defaultSize(width: 880, height: 560)
         .commands {
-            FileMenuCommands(appActions: appActions)
+            FileMenuCommands(appActions: appActions, client: client)
             EditLastMessageCommand(appActions: appActions)
             SearchCommand(appActions: appActions)
             QuickSwitchCommand(appActions: appActions)
@@ -355,6 +355,7 @@ final class AppActions {
     var showBrowseRooms = false
     var focusSearch = false
     var showQuickSwitch = false
+    var leaveRoomRequest: String?
     /// The currently focused timeline's edit-last-message action, if any.
     ///
     /// Plain registry slot replacing the old focused-value publishing: the
@@ -380,6 +381,8 @@ struct EditLastMessageTarget {
 /// The standard "New Window" item is removed since Relay supports only a single window.
 struct FileMenuCommands: Commands {
     let appActions: AppActions
+    let client: RelayClient
+    @AppStorage("selectedRoomId") private var selectedRoomId: String?
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -414,6 +417,20 @@ struct FileMenuCommands: Commands {
                 appActions.showBrowseRooms = true
             }
             .keyboardShortcut("d", modifiers: [.command, .shift])
+
+            Divider()
+
+            Button("Leave Room", systemImage: "door.right.hand.open", role: .destructive) {
+                appActions.leaveRoomRequest = selectedRoomId
+            }
+            .disabled(!canLeaveSelectedRoom)
+        }
+    }
+
+    private var canLeaveSelectedRoom: Bool {
+        guard let selectedRoomId else { return false }
+        return client.rooms.contains {
+            $0.roomId.value == selectedRoomId && $0.membership == .join
         }
     }
 }
