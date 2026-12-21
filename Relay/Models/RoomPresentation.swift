@@ -18,13 +18,14 @@ import Foundation
 ///
 /// MatrixKit's `SDRoom.isDirect` is spec-pure (`m.direct` account
 /// data only). For display and behavior defaults, Relay additionally treats
-/// a room as DM-like when it has no public alias and two or fewer joined
-/// members. This is computed on demand, never stored, so partial member
-/// lists under lazy loading can never latch a wrong value.
+/// a room as DM-like when it has no public alias and the server reports two
+/// or fewer joined members. An unknown count cannot establish a DM because
+/// lazy-loaded member lists may be incomplete.
 enum RoomPresentation {
     static func presentsAsDirect(
-        isDirect: Bool, isSpace: Bool, canonicalAlias: String?, joinedMemberCount: Int
+        isDirect: Bool, isSpace: Bool, canonicalAlias: String?, joinedMemberCount: Int?
     ) -> Bool {
-        isDirect || (!isSpace && canonicalAlias == nil && joinedMemberCount <= 2)
+        isDirect || (!isSpace && canonicalAlias == nil
+            && joinedMemberCount.map { $0 <= 2 } == true)
     }
 }

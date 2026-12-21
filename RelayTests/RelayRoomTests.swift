@@ -112,10 +112,25 @@ struct RelayRoomTests {
             ])
     }
 
-    @Test func emptyRoomPresentsAsDirect() {
-        // No members yet (lazy loading): the heuristic treats an
-        // unaliased room as DM-like, matching previous behavior.
-        #expect(room().presentsAsDirect)
+    @Test func emptyRoomDoesNotPresentAsDirect() {
+        #expect(!room().presentsAsDirect)
+    }
+
+    @Test func lazyLoadedGroupUnreadIsNotAttention() {
+        var room = self.room()
+        room.joinedMemberCount = 24
+        room.unreadCount = 7
+        room.memberDetails = [
+            UserId(unchecked: "@alice:example.com"): MemberContent(
+                membership: .join, displayname: "Alice"),
+        ]
+        room.latestMessage = textEvent(
+            id: "$m1", sender: "@alice:example.com", body: "Hello")
+
+        let row = RoomRowData.from(room: room, isMuted: false)
+        #expect(row.lastMessageAuthor == "Alice")
+        #expect(row.notificationCount == 7)
+        #expect(!row.needsAttention)
     }
 
     @Test func threeJoinedMembersIsNotDirect() {
@@ -126,11 +141,13 @@ struct RelayRoomTests {
             UserId(unchecked: "@a:example.com"): MemberContent(membership: .join),
             UserId(unchecked: "@b:example.com"): MemberContent(membership: .join),
         ]
+        room.joinedMemberCount = 3
         #expect(!room.presentsAsDirect)
     }
 
     @Test func presentingAvatarFallsBackToPeerInDM() {
         var room = self.room()
+        room.joinedMemberCount = 2
         room.memberDetails = [
             UserId(unchecked: "@me:example.com"): MemberContent(membership: .join),
             UserId(unchecked: "@peer:example.com"): MemberContent(

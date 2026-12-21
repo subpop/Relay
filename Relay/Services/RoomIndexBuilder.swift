@@ -178,6 +178,7 @@ actor RoomIndexBuilder {
                     isDirect: $0.isDirect))
             })
         room.memberCount = members.count
+        room.joinedMemberCount = row.joinedMemberCount
         room.displayName = MatrixStoreReader.displayName(
             room: row, members: members, localUser: localUser?.value)
         let decoder = JSONDecoder()

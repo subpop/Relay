@@ -32,6 +32,18 @@ struct RoomPresentationTests {
             canonicalAlias: nil, joinedMemberCount: 2))
     }
 
+    @Test func unknownMemberCountDoesNotPresentAsDirect() {
+        #expect(!RoomPresentation.presentsAsDirect(
+            isDirect: false, isSpace: false,
+            canonicalAlias: nil, joinedMemberCount: nil))
+    }
+
+    @Test func partiallyLoadedGroupDoesNotPresentAsDirect() {
+        #expect(!RoomPresentation.presentsAsDirect(
+            isDirect: false, isSpace: false,
+            canonicalAlias: nil, joinedMemberCount: 24))
+    }
+
     @Test func aliasedRoomNeverHeuristicDirect() {
         // Regression: a public, aliased room with a partially synced
         // member list must not present as a DM.

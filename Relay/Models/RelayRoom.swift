@@ -45,6 +45,8 @@ struct RelayRoom: Identifiable, Hashable, Sendable {
     var fullyReadEventId: EventId?
     var memberDetails: [UserId: MemberContent] = [:]
     var memberCount = 0
+    /// Server-reported joined members; unlike `memberCount`, not limited by lazy loading.
+    var joinedMemberCount: Int?
     var isSpace = false
     var isFavourite = false
     var isEncrypted = false
@@ -67,7 +69,7 @@ struct RelayRoom: Identifiable, Hashable, Sendable {
             isDirect: isDirect,
             isSpace: isSpace,
             canonicalAlias: canonicalAlias,
-            joinedMemberCount: memberDetails.values.filter { $0.membership == .join }.count)
+            joinedMemberCount: joinedMemberCount)
     }
 
     /// Avatar for list rows: the room avatar, falling back to the other
