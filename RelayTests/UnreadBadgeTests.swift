@@ -19,20 +19,23 @@ import Testing
 // MARK: - UnreadBadgeTests
 
 /// Unread tier math behind the room list's indicator: plain unreads read
-/// quietly, while mentions and DM activity need attention and turn the
-/// indicator red.
+/// quietly, while highlights and All Messages activity turn the indicator red.
 struct UnreadBadgeTests {
     private func room(
         notificationCount: Int = 0,
         highlightCount: Int = 0,
-        isDirect: Bool = false
+        isDirect: Bool = false,
+        isAllMessages: Bool = false,
+        isMuted: Bool = false
     ) -> RoomRowData {
         RoomRowData(
             roomId: "!test:example.com",
             name: "Test",
             notificationCount: notificationCount,
             highlightCount: highlightCount,
-            isDirect: isDirect)
+            isDirect: isDirect,
+            isAllMessages: isAllMessages,
+            isMuted: isMuted)
     }
 
     @Test func plainUnreadNeedsNoAttention() {
@@ -43,8 +46,17 @@ struct UnreadBadgeTests {
         #expect(room(notificationCount: 5, highlightCount: 2).needsAttention)
     }
 
-    @Test func directMessageUnreadNeedsAttention() {
-        #expect(room(notificationCount: 4, isDirect: true).needsAttention)
+    @Test func allMessagesUnreadNeedsAttention() {
+        #expect(room(notificationCount: 4, isAllMessages: true).needsAttention)
+    }
+
+    @Test func mentionsOnlyDirectMessageIsQuietWithoutMention() {
+        #expect(!room(notificationCount: 4, isDirect: true).needsAttention)
+    }
+
+    @Test func muteSuppressesAttention() {
+        #expect(!room(notificationCount: 4, highlightCount: 1,
+            isAllMessages: true, isMuted: true).needsAttention)
     }
 
     @Test func noUnreadNeedsNoAttention() {

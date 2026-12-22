@@ -173,8 +173,8 @@ struct RoomListRow: View {
         }
     }
 
-    /// Red for mentions, keyword highlights, or any unread in a DM;
-    /// blue for plain unreads in group rooms.
+    /// Red for unread messages in All Messages rooms or highlights in
+    /// Mentions Only rooms; blue for other unreads.
     private var unreadColor: Color {
         room.needsAttention ? Color(.systemRed) : Color(.systemBlue)
     }

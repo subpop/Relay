@@ -274,6 +274,7 @@ final class RelayClient {
     /// sync. Drives mute badges, row sorting, and the dock badge without
     /// per-render network calls.
     var notificationModeCache: [String: MatrixKit.RoomNotificationMode] = [:]
+    private var notificationModeSnapshot: NotificationModeSnapshot?
 
     /// Optimistically hidden room IDs awaiting a left sync delta and index update.
     private var pendingRoomLeaves = PendingRoomLeaves()
@@ -623,6 +624,7 @@ final class RelayClient {
         recentActivity = []
         sessionStartedAt = nil
         notificationModeCache = [:]
+        notificationModeSnapshot = nil
         pendingRoomLeaves.reset()
         notificationKeywords = []
         cachedRooms = []
@@ -968,10 +970,8 @@ final class RelayClient {
         !eventId.hasPrefix("local:")
     }
 
-    /// Unread count for display: zero when the room's newest server event
-    /// is one this client already marked read (the synced server count may
-    /// still be stale). Falls back to the server count when a newer event
-    /// arrived or nothing was marked yet.
+    /// Unread count for display: clear optimistically while the store-backed
+    /// room snapshot catches up to a local read marker.
     func displayUnreadCount(for room: RelayRoom) -> Int {
         isOptimisticallyRead(room) ? 0 : room.unreadCount
     }
@@ -1133,6 +1133,8 @@ final class RelayClient {
             snapshot = nil
         }
         notificationKeywords = snapshot?.keywords ?? []
+        notificationModeSnapshot = snapshot
+        try? await storeWriter?.setNotificationKeywords(notificationKeywords)
         for room in rooms {
             let isOneToOne = room.presentsAsDirect
             notificationModeCache[room.roomId.value] =
@@ -1501,12 +1503,14 @@ final class RelayClient {
     func addNotificationKeyword(_ keyword: String) async throws {
         guard let client else { return }
         try await client.notifications.addNotificationKeyword(keyword)
+        await refreshNotificationModes()
     }
 
     /// Remove a notification keyword.
     func removeNotificationKeyword(_ keyword: String) async throws {
         guard let client else { return }
         try await client.notifications.removeNotificationKeyword(keyword)
+        await refreshNotificationModes()
     }
 
     /// Whether call notifications are enabled.
@@ -3236,6 +3240,12 @@ final class RelayClient {
             syncJoinedRoomIds.subtract(syncedPendingIds)
             cachedRooms = joined.sorted {
                 Self.latestTimestamp(of: $0) > Self.latestTimestamp(of: $1)
+            }
+            if let snapshot = notificationModeSnapshot {
+                for room in joined where notificationModeCache[room.roomId.value] == nil {
+                    notificationModeCache[room.roomId.value] = snapshot.mode(
+                        for: room.roomId, isOneToOne: room.presentsAsDirect)
+                }
             }
             pendingRoomLeaves.reconcile(joinedRoomIds: joinedRoomIds)
             cachedInvitedRooms = invited.sorted { $0.displayName < $1.displayName }

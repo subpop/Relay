@@ -78,4 +78,26 @@ struct RelayNotificationDeliveryTests {
             roomForId: { _ in room }, effectiveMode: { _ in .allMessages })
         #expect(await iterator.next()?.eventId == "$first")
     }
+
+    @Test func modesFilterLiveEvents() async {
+        let room = RelayRoom(roomId: roomId, displayName: "Test", membership: .join)
+        let plain = event(id: "$plain", sender: "@alice:example.org", body: "hello", timestamp: 1)
+        let mention = event(id: "$mention", sender: "@alice:example.org", body: "ping", timestamp: 2)
+        let delta = SyncDelta(
+            nextBatch: "s2", liveEventIds: [roomId: [plain.eventId, mention.eventId]],
+            joined: [roomId: JoinedRoomDelta(timeline: [plain, mention])])
+        for (mode, expected) in [
+            (RoomNotificationMode.allMessages, ["$plain", "$mention"]),
+            (.mentionsAndKeywordsOnly, ["$mention"]),
+        ] {
+            let delivery = RelayNotificationDelivery()
+            var iterator = delivery.events().makeAsyncIterator()
+            await delivery.process(
+                delta, localUser: localUser, keywords: ["ping"],
+                roomForId: { _ in room }, effectiveMode: { _ in mode })
+            for eventId in expected {
+                #expect(await iterator.next()?.eventId == eventId)
+            }
+        }
+    }
 }

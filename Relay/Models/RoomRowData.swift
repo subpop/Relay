@@ -33,6 +33,7 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
     var notificationCount: Int = 0
     var highlightCount: Int = 0
     var isDirect: Bool = false
+    var isAllMessages: Bool = false
     var isMuted: Bool = false
     var isFavourite: Bool = false
     var isSpace: Bool = false
@@ -46,10 +47,9 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
 
     private static let formattedPreviewCache = ParseCache<PreviewKey, String>(capacity: 256)
 
-    /// Unread activity that specifically needs attention: a mention, `@room`
-    /// ping, or keyword highlight, or any notification in a DM.
+    /// Activity that needs attention under this room's notification mode.
     var needsAttention: Bool {
-        highlightCount > 0 || (isDirect && notificationCount > 0)
+        !isMuted && (isAllMessages && notificationCount > 0 || highlightCount > 0)
     }
 
     /// Map a live room, resolving the mention preview and mute state.
@@ -57,10 +57,11 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
     /// to compute once per refresh, not per row render). Passing `client`
     /// applies its optimistic unread clear so badges drop immediately
     /// after marking read, instead of lingering on the stale synced
-    /// server count.
+    /// stored count.
     static func from(room: RelayRoom, isMuted: Bool, client: RelayClient? = nil) -> RoomRowData {
         let latest = room.latestMessage
         let sender = latest.map(\.sender)
+        let mode = client?.notificationMode(roomId: room.roomId.value)
         return RoomRowData(
             roomId: room.roomId.value,
             name: room.displayName,
@@ -74,6 +75,7 @@ struct RoomRowData: Identifiable, Hashable, Sendable {
             notificationCount: client?.displayUnreadCount(for: room) ?? room.unreadCount,
             highlightCount: client?.displayHighlightCount(for: room) ?? room.highlightCount,
             isDirect: room.presentsAsDirect,
+            isAllMessages: mode == .allMessages || (mode == nil && room.presentsAsDirect),
             isMuted: isMuted,
             isFavourite: room.isFavourite,
             isSpace: room.isSpace,

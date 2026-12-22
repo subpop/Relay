@@ -60,9 +60,8 @@ final class RelayNotificationDelivery {
                 else { continue }
                 let mode = await effectiveMode(room)
                 guard mode != .mute else { continue }
-                let mention = isMention(
-                    body: content.body, mentions: content.mentions,
-                    myId: localUser, keywords: keywords)
+                let mention = NotificationHighlight.matches(
+                    event, localUser: localUser, keywords: keywords)
                 if mode == .mentionsAndKeywordsOnly, !mention { continue }
                 notifiedEventIds.insert(event.eventId.value)
                 lastNotifiedEventTimestamp[roomId.value] = max(
@@ -82,17 +81,4 @@ final class RelayNotificationDelivery {
         }
     }
 
-    private func isMention(
-        body: String, mentions: Mentions?, myId: UserId, keywords: [String]
-    ) -> Bool {
-        if let mentions {
-            if mentions.room == true { return true }
-            if let userIds = mentions.userIds, userIds.contains(myId) { return true }
-        }
-        if body.localizedStandardContains(myId.value) { return true }
-        for keyword in keywords where !keyword.isEmpty {
-            if body.localizedStandardContains(keyword) { return true }
-        }
-        return false
-    }
 }
