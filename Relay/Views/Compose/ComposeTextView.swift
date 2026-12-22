@@ -238,7 +238,9 @@ struct ComposeTextView: NSViewRepresentable {
         var lastMode: ComposeMode?
         private var substitutionDefaults: (dashes: Bool, quotes: Bool, text: Bool, spelling: Bool, links: Bool)?
 
-        func configureSubstitutions(on textView: ComposeInputTextView) {
+        func configureSubstitutions(
+            on textView: ComposeInputTextView, defaults: UserDefaults = .standard
+        ) {
             if substitutionDefaults == nil {
                 substitutionDefaults = (
                     textView.isAutomaticDashSubstitutionEnabled,
@@ -247,13 +249,18 @@ struct ComposeTextView: NSViewRepresentable {
                     textView.isAutomaticSpellingCorrectionEnabled,
                     textView.isAutomaticLinkDetectionEnabled)
             }
-            guard let defaults = substitutionDefaults else { return }
+            guard let initial = substitutionDefaults else { return }
             let literal = parent.mode != .richText
-            textView.isAutomaticDashSubstitutionEnabled = !literal && defaults.dashes
-            textView.isAutomaticQuoteSubstitutionEnabled = !literal && defaults.quotes
-            textView.isAutomaticTextReplacementEnabled = !literal && defaults.text
-            textView.isAutomaticSpellingCorrectionEnabled = !literal && defaults.spelling
-            textView.isAutomaticLinkDetectionEnabled = !literal && defaults.links
+            textView.isAutomaticDashSubstitutionEnabled = !literal &&
+                (defaults.object(forKey: "NSAutomaticDashSubstitutionEnabled") as? Bool ?? initial.dashes)
+            textView.isAutomaticQuoteSubstitutionEnabled = !literal &&
+                (defaults.object(forKey: "NSAutomaticQuoteSubstitutionEnabled") as? Bool ?? initial.quotes)
+            textView.isAutomaticTextReplacementEnabled = !literal &&
+                (defaults.object(forKey: "NSAutomaticTextReplacementEnabled") as? Bool ?? initial.text)
+            textView.isAutomaticSpellingCorrectionEnabled = !literal &&
+                (defaults.object(forKey: "NSAutomaticSpellingCorrectionEnabled") as? Bool ?? initial.spelling)
+            textView.isAutomaticLinkDetectionEnabled = !literal &&
+                (defaults.object(forKey: "NSAutomaticLinkDetectionEnabled") as? Bool ?? initial.links)
         }
 
         func apply(_ format: ComposeFormat, url: URL?) {

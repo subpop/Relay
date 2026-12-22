@@ -176,13 +176,57 @@ struct ComposeEmojiPaletteTests {
         ComposeViewModel().showEmojiPalette()
     }
 
-    @Test func plainTextDisablesSmartSubstitutions() throws {
+    @Test(arguments: [ComposeMode.plainText, .markdown])
+    func literalModesDisableSmartSubstitutions(mode: ComposeMode) throws {
         let compose = ComposeViewModel()
-        compose.mode = .plainText
+        compose.mode = mode
         let field = try field(for: compose, in: makeWindow()) {}
         #expect(!field.view.isAutomaticDashSubstitutionEnabled)
         #expect(!field.view.isAutomaticQuoteSubstitutionEnabled)
         #expect(!field.view.isAutomaticTextReplacementEnabled)
+        #expect(!field.view.isAutomaticSpellingCorrectionEnabled)
+        #expect(!field.view.isAutomaticLinkDetectionEnabled)
+    }
+
+    @Test func richTextRestoresCurrentSubstitutionPreferences() throws {
+        let suite = "compose-substitutions-\(UUID().uuidString)"
+        let preferences = try #require(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let keys = [
+            "NSAutomaticDashSubstitutionEnabled", "NSAutomaticQuoteSubstitutionEnabled",
+            "NSAutomaticTextReplacementEnabled", "NSAutomaticSpellingCorrectionEnabled",
+            "NSAutomaticLinkDetectionEnabled",
+        ]
+        for key in keys { preferences.set(true, forKey: key) }
+
+        let field = try field(for: ComposeViewModel(), in: makeWindow()) {}
+        var editor = field.coordinator.parent
+        editor.mode = .plainText
+        field.coordinator.parent = editor
+        field.coordinator.configureSubstitutions(on: field.view, defaults: preferences)
+        for key in keys { preferences.set(false, forKey: key) }
+
+        editor.mode = .richText
+        field.coordinator.parent = editor
+        field.coordinator.configureSubstitutions(on: field.view, defaults: preferences)
+        #expect(!field.view.isAutomaticDashSubstitutionEnabled)
+        #expect(!field.view.isAutomaticQuoteSubstitutionEnabled)
+        #expect(!field.view.isAutomaticTextReplacementEnabled)
+        #expect(!field.view.isAutomaticSpellingCorrectionEnabled)
+        #expect(!field.view.isAutomaticLinkDetectionEnabled)
+
+        for key in keys { preferences.set(true, forKey: key) }
+        editor.mode = .plainText
+        field.coordinator.parent = editor
+        field.coordinator.configureSubstitutions(on: field.view, defaults: preferences)
+        editor.mode = .richText
+        field.coordinator.parent = editor
+        field.coordinator.configureSubstitutions(on: field.view, defaults: preferences)
+        #expect(field.view.isAutomaticDashSubstitutionEnabled)
+        #expect(field.view.isAutomaticQuoteSubstitutionEnabled)
+        #expect(field.view.isAutomaticTextReplacementEnabled)
+        #expect(field.view.isAutomaticSpellingCorrectionEnabled)
+        #expect(field.view.isAutomaticLinkDetectionEnabled)
     }
 }
 
