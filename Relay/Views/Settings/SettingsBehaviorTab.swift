@@ -28,6 +28,7 @@ struct SettingsBehaviorTab: View {
     @AppStorage("behavior.alwaysLoadNewest") private var alwaysLoadNewest = true
     @AppStorage("behavior.showMembershipEvents") private var showMembershipEvents = true
     @AppStorage("behavior.showStateEvents") private var showStateEvents = true
+    @AppStorage(ComposeMode.defaultKey) private var defaultComposeMode: ComposeMode = .richText
     @AppStorage("analytics.giphy.optIn") private var giphyAnalyticsOptIn = false
 
     var body: some View {
@@ -47,6 +48,17 @@ struct SettingsBehaviorTab: View {
                 Text("Privacy")
                 Text("Public read receipts and typing indicators are visible to other members in a room.")
             } footer: {
+            }
+
+            Section {
+                Picker("Default Compose Mode", selection: $defaultComposeMode) {
+                    ForEach(ComposeMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+            } header: {
+                Text("Composing")
+                Text("Applies to rooms without a chosen compose mode. Unsent drafts keep their mode.")
             }
 
             Section {

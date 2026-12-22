@@ -27,6 +27,11 @@ import SwiftUI
 @MainActor
 final class ComposeDraftStore {
     private var drafts: [String: ComposeViewModel] = [:]
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
 
     /// Returns the compose view model for a room, creating one if needed.
     ///
@@ -34,7 +39,7 @@ final class ComposeDraftStore {
     /// - Returns: The cached or newly created ``ComposeViewModel``.
     func draft(for roomId: String) -> ComposeViewModel {
         let defaultMode = RoomBehaviorStore.shared.overrides(for: roomId).composeMode
-            .flatMap(ComposeMode.init(rawValue:)) ?? .richText
+            .flatMap(ComposeMode.init(rawValue:)) ?? ComposeMode.preferredDefault(in: defaults)
         if let existing = drafts[roomId] {
             existing.defaultMode = defaultMode
             if !existing.hasContent && existing.editingMessage == nil {

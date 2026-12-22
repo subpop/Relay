@@ -20,6 +20,12 @@ enum ComposeMode: String, CaseIterable, Identifiable {
     case markdown
     case plainText
 
+    static let defaultKey = "behavior.defaultComposeMode"
+
+    static func preferredDefault(in defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: defaultKey).flatMap(Self.init(rawValue:)) ?? .richText
+    }
+
     var id: String { rawValue }
 
     var label: String {

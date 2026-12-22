@@ -116,6 +116,32 @@ struct ComposeFormattingTests {
         #expect(ComposeDraftStore().draft(for: roomId).mode == .richText)
     }
 
+    @Test func globalDefaultAppliesWithoutRoomOverrideAndPreservesDrafts() throws {
+        let suite = "compose-default-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let roomId = "!compose-default-\(UUID().uuidString):example.org"
+        let store = RoomBehaviorStore.shared
+        defer { store.setOverrides(.init(), for: roomId) }
+
+        let drafts = ComposeDraftStore(defaults: defaults)
+        #expect(drafts.draft(for: roomId).mode == .richText)
+
+        defaults.set(ComposeMode.markdown.rawValue, forKey: ComposeMode.defaultKey)
+        let compose = drafts.draft(for: roomId)
+        #expect(compose.mode == .markdown)
+        compose.text = "unfinished"
+        defaults.set(ComposeMode.plainText.rawValue, forKey: ComposeMode.defaultKey)
+        #expect(drafts.draft(for: roomId).mode == .markdown)
+        #expect(compose.defaultMode == .plainText)
+        compose.text = ""
+        #expect(drafts.draft(for: roomId).mode == .plainText)
+
+        compose.chooseMode(.richText, for: roomId)
+        #expect(drafts.draft(for: roomId).mode == .richText)
+        #expect(ComposeDraftStore(defaults: defaults).draft(for: roomId).mode == .richText)
+    }
+
     @Test func linkedMentionIsNotReplacedInsideItsOwnURL() {
         let compose = ComposeViewModel()
         compose.mode = .markdown

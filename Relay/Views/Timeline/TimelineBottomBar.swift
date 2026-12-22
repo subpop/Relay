@@ -32,12 +32,13 @@ struct TimelineBottomBar: View {
     @Environment(\.gifSearchService) private var gifSearchService
 
     @AppStorage("safety.sendTypingNotifications") private var sendTypingNotifications = true
+    @AppStorage(ComposeMode.defaultKey) private var defaultComposeMode: ComposeMode = .richText
 
     @State private var isJoiningSuccessor = false
 
     private var roomComposeMode: ComposeMode {
         RoomBehaviorStore.shared.overrides(for: roomId).composeMode
-            .flatMap(ComposeMode.init(rawValue:)) ?? .richText
+            .flatMap(ComposeMode.init(rawValue:)) ?? defaultComposeMode
     }
 
     var body: some View {
