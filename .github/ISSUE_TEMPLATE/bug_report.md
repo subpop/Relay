@@ -30,5 +30,12 @@ If applicable, add screenshots to help explain your problem.
 * Relay version (i.e. 0.6.18):
 * Sliding sync or Classic sync
 
+###
+If the issue recently occurred, run the following command to collect diagnostic log output.
+
+```
+log show --last 10m --predicate 'subsystem == "app.subpop.Relay" OR subsystem == "app.subpop.Relay.performance" OR subsystem == "app.subpop.MatrixKit"' --debug --info --signpost
+```
+
 ### Additional Notes
 Add any other context about the problem here.
