@@ -80,12 +80,20 @@ final class RelaySessionAuthentication {
             logoURI: "https://subpop.github.io/Relay/logo-256.png",
             redirectURI: "io.github.subpop.relay:/",
             transportConfiguration: transportConfiguration)
-        let callback = try await openURL(pending.authorizationURL)
+        let callback: URL
+        do {
+            callback = try await openURL(pending.authorizationURL)
+        } catch {
+            // Cancelled or failed in the browser: release the pending login's transport.
+            await MatrixClient.cancelOIDCBrowserLogin(pending)
+            throw error
+        }
         guard
             let components = URLComponents(url: callback, resolvingAgainstBaseURL: false),
             let code = components.queryItems?.first(where: { $0.name == "code" })?.value,
             let state = components.queryItems?.first(where: { $0.name == "state" })?.value
         else {
+            await MatrixClient.cancelOIDCBrowserLogin(pending)
             throw RelayError.oauthInvalidURL
         }
         return try await MatrixClient.completeOIDCBrowserLogin(
